@@ -35,7 +35,7 @@ import { LazyDetails } from '../../components/LazyDetails';
 import { TacticTags } from '../../components/TacticTags';
 import { ICON_BTN, MENU_ITEM, MENU_LIST } from '../../lib/touchTargets';
 import { closeMenu } from '../../lib/closeMenu';
-import { EllipsisVerticalIcon } from '../../components/icons';
+import { ChevronLeftIcon, EllipsisVerticalIcon } from '../../components/icons';
 
 /** 成功・情報の通知を自動で消すまでの時間（読み切れる長さ。エラーは自動で消さない） */
 const INFO_TOAST_MS = 5_000;
@@ -65,7 +65,9 @@ export const Route = createFileRoute('/kifus/$id')({
   // 無い棋譜（他人の棋譜も同じ 404）は「見つかりません」、それ以外の失敗は状態コードを含めて
   // 「読み込めませんでした」（どちらもルートの既定の表示。`components/RouteFallbacks.tsx`）
   loader: async ({ params }) => {
-    const result = await callApi(client.api.kifus[':no'].$get({ param: { no: params.id } }));
+    const result = await callApi(
+      client.api.kifus[':no'].$get({ param: { no: params.id } }),
+    );
     if (result.ok) return result.data;
     if (result.status === 404) throw notFound();
     throw new Error(`棋譜を読み込めませんでした: ${result.error}`);
@@ -168,7 +170,9 @@ function KifuDetailPage() {
     setDismissedError(null);
     setBusy(true);
     const result = await callApi(
-      client.api.kifus[':no'].reanalyze.$post({ param: { no: String(kifu.no) } }),
+      client.api.kifus[':no'].reanalyze.$post({
+        param: { no: String(kifu.no) },
+      }),
       { fallback: (status) => `再解析に失敗しました (${status})` },
     );
     setBusy(false);
@@ -188,36 +192,34 @@ function KifuDetailPage() {
 
   return (
     <div>
-      <div className="flex items-center gap-4 mb-4">
-        <Link to="/" className="btn btn-ghost btn-sm">
-          ← 一覧
-        </Link>
-        {/* 戦型はタイトルの直下に置く。対局の性格を一目で掴む情報なので、
-            盤面やメニューより先に目に入る位置がよい */}
-        <div className="min-w-0">
+      {/*
+        見出しは 2 行（prd/05 §5・2026-12-02 決定）。1 行目は ← ・棋譜名・⋯、2 行目は戦型と「問題」。
+        🔒 **棋譜名の行に「問題」を置かない**——1 行に並べていた頃は、問題のボタン（解析前は案内の文つき）と
+        「← 一覧」に幅を取られ、375px で棋譜名が 4 字ほどで折り返していた
+      */}
+      <div className="mb-4">
+        <div className="flex items-start gap-2">
+          {/* 一覧へ戻る。字は置かずアイコンだけ（棋譜名に幅を回す。ヘッダーの「棋譜一覧」がいつでも押せる） */}
+          <Link
+            to="/"
+            className={ICON_BTN}
+            aria-label="棋譜一覧へ"
+            title="棋譜一覧へ"
+          >
+            <ChevronLeftIcon />
+          </Link>
           {/* 🔴 **段階のバッジは置かない**（決定・2026-09-05 後段）。簡易解析だけが
-              終わっている状態は直後に詳細解析が走る一時的な状態で、モバイルの横幅を
-              恒久的に食う表示に見合わない。段階は解析中の進捗バーの濃さで分かる */}
-          <h2 className="text-2xl font-bold">
+            終わっている状態は直後に詳細解析が走る一時的な状態で、モバイルの横幅を
+            恒久的に食う表示に見合わない。段階は解析中の進捗バーの濃さで分かる */}
+          <h2 className="min-w-0 flex-1 text-2xl font-bold">
             {/* 棋譜の番号（所有者ごと。prd/14 §4.4）。一覧と同じく控えめに添える */}
             <span className="mr-2 text-base font-normal tabular-nums text-base-content/50">
               #{kifu.no}
             </span>
             {kifu.title}
           </h2>
-          <TacticTags tactics={kifu.tactics} userSide={userSide} className="mt-1" />
-        </div>
-        {/* その対局の問題を解きに行く（prd/13 §7.10）。⋯ の左に表で置く——押せない状態も見せる */}
-        <KifuDrillsButton
-          kifuNo={kifu.no}
-          kifu={{
-            drillCount: kifu.drillCount,
-            drillCorrectCount: kifu.drillCorrectCount,
-            analysisProfile: kifu.analysisProfile, failed: !!kifu.analysisError }}
-          className="ml-auto"
-        />
-        <div className="dropdown dropdown-end">
-          {/*
+          <div className="dropdown dropdown-end">
+            {/*
             🔒 **⋯ メニューは表示サイズの設定（`controlSize`）に連動させない**
             （prd/05 §2.1・決定 2026-09-01）。操作ボタンをモバイルでも 32px まで
             縮められるようにした例外は、**取り返しのつかない操作（削除・再解析）が
@@ -225,40 +227,54 @@ function KifuDetailPage() {
             ここを一緒に縮めると的が小さくなるだけでなく、その論の足が外れる。
             トリガーも項目も**設定に関わらず常に 44px**（`lib/touchTargets.ts`）。
           */}
-          <button
-            tabIndex={0}
-            className={ICON_BTN}
-            aria-label="メニュー"
-          >
-            <EllipsisVerticalIcon />
-          </button>
-          <ul tabIndex={0} className={clsx(MENU_LIST, 'w-32')}>
-            {/* メニュー項目は押しても dropdown が閉じないので、実行前に明示的に閉じる（`lib/closeMenu.ts`） */}
-            <li>
-              <button
-                onClick={() => {
-                  closeMenu();
-                  void handleReanalyze();
-                }}
-                className={MENU_ITEM}
-                disabled={busy}
-              >
-                再解析
-              </button>
-            </li>
-            <li>
-              <button
-                onClick={() => {
-                  closeMenu();
-                  void handleDelete();
-                }}
-                className={clsx(MENU_ITEM, 'text-error')}
-                disabled={busy}
-              >
-                削除
-              </button>
-            </li>
-          </ul>
+            <button tabIndex={0} className={ICON_BTN} aria-label="メニュー">
+              <EllipsisVerticalIcon />
+            </button>
+            <ul tabIndex={0} className={clsx(MENU_LIST, 'w-32')}>
+              {/* メニュー項目は押しても dropdown が閉じないので、実行前に明示的に閉じる（`lib/closeMenu.ts`） */}
+              <li>
+                <button
+                  onClick={() => {
+                    closeMenu();
+                    void handleReanalyze();
+                  }}
+                  className={MENU_ITEM}
+                  disabled={busy}
+                >
+                  再解析
+                </button>
+              </li>
+              <li>
+                <button
+                  onClick={() => {
+                    closeMenu();
+                    void handleDelete();
+                  }}
+                  className={clsx(MENU_ITEM, 'text-error')}
+                  disabled={busy}
+                >
+                  削除
+                </button>
+              </li>
+            </ul>
+          </div>
+        </div>
+        {/*
+          戦型（対局の性格を一目で掴む情報なので棋譜名の直下）と、その対局の問題を解きに行くボタン（prd/13 §7.10。右寄せ）。
+          押せない状態も見せる。戦型が無ければボタンだけが右に出る
+        */}
+        <div className="flex items-center gap-2 mt-1 flex-wrap">
+          <TacticTags tactics={kifu.tactics} userSide={userSide} />
+          <KifuDrillsButton
+            kifuNo={kifu.no}
+            kifu={{
+              drillCount: kifu.drillCount,
+              drillCorrectCount: kifu.drillCorrectCount,
+              analysisProfile: kifu.analysisProfile,
+              failed: !!kifu.analysisError,
+            }}
+            className="ml-auto"
+          />
         </div>
       </div>
 

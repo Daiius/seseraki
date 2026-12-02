@@ -4,7 +4,7 @@ import { drillRound, lastKifuDrill } from '../lib/drillRound';
 import { todayCorrectOf, useDrillDaily } from '../lib/drillDaily';
 import { MODE_LABEL, MODES, modeSearch, type DrillsSearch } from '../lib/drillSearch';
 import { ICON_BTN, MENU_ITEM, MENU_LIST } from '../lib/touchTargets';
-import { ArrowRestartIcon, BookOpenIcon, EllipsisVerticalIcon, EyeSlashIcon, HomeIcon } from './icons';
+import { ArrowRestartIcon, BookOpenIcon, EllipsisVerticalIcon, EyeSlashIcon, HomeIcon, ListBulletIcon } from './icons';
 // daisyUI の dropdown はフォーカスで開閉するので、項目を押したらフォーカスを外して閉じる
 import { closeMenu } from '../lib/closeMenu';
 
@@ -141,9 +141,12 @@ export function Exhausted({ search }: { search: DrillsSearch }) {
             search={last ? { ply: last.moveNumber + 1 } : {}}
             className="btn btn-sm btn-primary"
           >
+            {/* アイコンはケバブの「元の対局」・ヘッダーの「棋譜一覧」と揃える */}
+            <BookOpenIcon className="size-4" />
             棋譜詳細へ
           </Link>
           <Link to="/" className="btn btn-sm">
+            <ListBulletIcon className="size-4" />
             棋譜一覧へ
           </Link>
         </div>

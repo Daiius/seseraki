@@ -11,6 +11,8 @@ import { useDisplaySize } from '../lib/displaySize';
 import { controlButtonsOf } from '../lib/touchTargets';
 import { isNavIgnored, navActionOf, type NavAction } from '../lib/keyboardNav';
 import { canStep, lineTexts, stepCursor, type ReplayCursor, type ReplayLine } from '../lib/drillReplay';
+import { EvaluateButton } from './BoardControls';
+import type { StudyControls } from './StudyBoard';
 
 /*
   出題の手順の再生（prd/13 §7.9）。盤の下の送りの行と、手順 1 本の表示。
@@ -20,20 +22,40 @@ import { canStep, lineTexts, stepCursor, type ReplayCursor, type ReplayLine } fr
   出題の再生には要らない
 */
 
-/** 盤の下の送りの行（≪ ◀ n/N ▶ ≫）。再生に入っていなければ位置を `–` にする */
+/**
+ * 盤の下の送りの行（≪ ◀ n/N ▶ ≫）。再生に入っていなければ位置を `–` にする。
+ *
+ * 解答後は盤が検討盤になる（prd/13 §7.12）ので、`study` を渡すと**棋譜詳細のコントローラー行と同じ切り替え**をする:
+ * 検討中は ≪ ◀ ▶ ≫ が検討の起点・undo・redo・最後へになり（位置は「検討」）、行の右端に「評価する」を常に置く
+ */
 export function ReplayControls({
   lines,
   cursor,
   onMove,
+  study,
 }: {
   lines: readonly ReplayLine[];
   cursor: ReplayCursor | null;
   onMove: (next: ReplayCursor) => void;
+  /** 解答後の検討の操作（解く前・詰将棋の途中の間違いの再生では渡さない） */
+  study?: StudyControls;
 }) {
   const { displaySize } = useDisplaySize();
   const btn = controlButtonsOf(displaySize.controlSize);
   const length = lines[cursor?.line ?? 0]?.moves.length ?? 0;
+  const studying = study?.studying ?? false;
+  /** 検討中の割り当て（`BoardControls` と同じ。成 / 不成の選択待ちの振り替えは各操作が持つ） */
+  const studyOps: Record<NavAction, { run: () => void; enabled: boolean; title: string }> | null =
+    study && studying
+      ? {
+          first: { run: study.undoAll, enabled: study.canUndo, title: '検討の最初へ (Home)' },
+          back: { run: study.undo, enabled: study.canUndo, title: '検討を1手戻す (←)' },
+          forward: { run: study.redo, enabled: study.canRedo, title: '戻したのをやり直す (→)' },
+          last: { run: study.redoAll, enabled: study.canRedo, title: '検討の最後へ (End)' },
+        }
+      : null;
   const go = (action: NavAction) => {
+    if (studyOps) return studyOps[action].run();
     const next = stepCursor(lines, cursor, action);
     if (next) onMove(next);
   };
@@ -42,9 +64,9 @@ export function ReplayControls({
       type="button"
       className={clsx(className, 'btn-outline')}
       onClick={() => go(action)}
-      disabled={!canStep(lines, cursor, action)}
-      title={title}
-      aria-label={label}
+      disabled={studyOps ? !studyOps[action].enabled : !canStep(lines, cursor, action)}
+      title={studyOps ? studyOps[action].title : title}
+      aria-label={studyOps ? studyOps[action].title.replace(/ \(.*\)$/, '') : label}
     >
       {icon}
     </button>
@@ -54,10 +76,11 @@ export function ReplayControls({
       {button('first', btn.icon, '手順の最初へ (Home)', '手順の最初へ', <ChevronDoubleLeftIcon />)}
       {button('back', btn.iconFlex, '1 手戻る (←)', '1 手戻る', <ChevronLeftIcon />)}
       <span className="text-sm font-mono text-base-content/60 w-14 text-center shrink-0">
-        {cursor ? cursor.position : '–'}/{length}
+        {studying ? '検討' : `${cursor ? cursor.position : '–'}/${length}`}
       </span>
       {button('forward', btn.iconFlex, '1 手進む (→)', '1 手進む', <ChevronRightIcon />)}
       {button('last', btn.icon, '手順の最後へ (End)', '手順の最後へ', <ChevronDoubleRightIcon />)}
+      {study && <EvaluateButton study={study} />}
     </div>
   );
 }

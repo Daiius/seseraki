@@ -158,6 +158,13 @@ export interface StudyBoardProps {
    */
   initialSession?: StudySession;
   initialEval?: EvalState;
+  /** 操作パネルの「戻る」の名前（既定は「棋譜に戻る」。出題の解答後は「手順に戻る」。prd/13 §7.12） */
+  resetLabel?: string;
+  /**
+   * 盤と駒台の器のクラス（`BoardWithHands` の `className` / `boardClassName`）。省けば棋譜詳細の並べ方。
+   * 出題の解答後は、解く前の盤と同じ並べ方を渡す（解いた瞬間に盤が動かないように）
+   */
+  boardLayout?: { className?: string; boardClassName?: string };
 }
 
 /**
@@ -206,6 +213,8 @@ export function StudyBoard({
   thresholds = DEFAULT_THRESHOLDS,
   initialSession,
   initialEval,
+  resetLabel,
+  boardLayout = { className: 'flex flex-col gap-1 max-w-fit mx-auto md:mx-0', boardClassName: 'w-fit no-tap-select' },
 }: StudyBoardProps) {
   const [session, setSession] = useState<StudySession>(
     () => initialSession ?? createStudySession(baseState),
@@ -452,8 +461,8 @@ export function StudyBoard({
   const group = (
     <>
       <BoardWithHands
-        className="flex flex-col gap-1 max-w-fit mx-auto md:mx-0"
-        boardClassName="w-fit no-tap-select"
+        className={boardLayout.className}
+        boardClassName={boardLayout.boardClassName}
         state={state}
         flipped={flipped}
         lastMoveTo={displayLastMoveTo}
@@ -478,6 +487,7 @@ export function StudyBoard({
           canTogglePromotion={canTogglePromotion(shown)}
           lastMovePromoted={isLastMovePromoted(shown)}
           onReset={() => edit(resetStudy(session))}
+          resetLabel={resetLabel}
           onToggleTurn={guard(() => edit(toggleTurn(shown)))}
           onTogglePromotion={guard(() => edit(togglePromotion(shown)))}
         />

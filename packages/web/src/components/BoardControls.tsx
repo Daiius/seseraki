@@ -79,11 +79,6 @@ export function BoardControls({
   const { displaySize } = useDisplaySize();
   const btn = controlButtonsOf(displaySize.controlSize);
   // 見た目の判断（disabled / busy / title）は純関数（`lib/evaluateButton.ts`）に切り出してある
-  const evalView = evaluateButtonViewState({
-    studying: study.studying,
-    grading: study.grading,
-    evaluating: study.evaluating,
-  });
 
   return (
     <div className="flex items-center gap-2 max-w-3xl no-tap-select">
@@ -140,32 +135,46 @@ export function BoardControls({
       >
         <FlipIcon />
       </button>
-      {/*
-        評価する（7 つ目・決定 2026-09-01）。🔒 **枠は他の 6 つと揃える（`btn-outline`）。
-        この 1 つだけ塗らない**——手送りの行で 1 つだけ目立たせると主従が入れ替わる。
-        `aria-label` は固定文言（状況で変わるのは `title` だけ）。
-        ⚠ **評価中はアイコンをスピナーに差し替える。ボタンの寸法は変えない**——
-        アイコン / スピナーを同じ `size-5` の枠に収め、md 以上のラベルは常に出したままにする
-        （差し替えで行が動かないように）。
-      */}
-      <button
-        type="button"
-        className={clsx(btn.eval, 'btn-outline')}
-        onClick={study.evaluate}
-        disabled={evalView.disabled}
-        aria-busy={evalView.busy}
-        aria-label="この局面を評価する"
-        title={evalView.title}
-      >
-        <span className="size-5 shrink-0 flex items-center justify-center">
-          {evalView.busy ? (
-            <span className="loading loading-spinner loading-xs" aria-hidden="true" />
-          ) : (
-            <CpuChipIcon />
-          )}
-        </span>
-        <span className="hidden md:inline">評価</span>
-      </button>
+      <EvaluateButton study={study} />
     </div>
+  );
+}
+
+/**
+ * 「評価する」（棋譜のコントローラー行の 7 つ目・決定 2026-09-01。出題の解答後の送りの行でも使う。prd/13 §7.12）。
+ *
+ * 🔒 **枠は他の 6 つと揃える（`btn-outline`）。
+ * この 1 つだけ塗らない**——手送りの行で 1 つだけ目立たせると主従が入れ替わる。
+ * `aria-label` は固定文言（状況で変わるのは `title` だけ）。
+ * ⚠ **評価中はアイコンをスピナーに差し替える。ボタンの寸法は変えない**——
+ * アイコン / スピナーを同じ `size-5` の枠に収め、md 以上のラベルは常に出したままにする
+ * （差し替えで行が動かないように）。
+ */
+export function EvaluateButton({ study }: { study: StudyControls }) {
+  const btn = controlButtonsOf(useDisplaySize().displaySize.controlSize);
+  const evalView = evaluateButtonViewState({
+    studying: study.studying,
+    grading: study.grading,
+    evaluating: study.evaluating,
+  });
+  return (
+    <button
+      type="button"
+      className={clsx(btn.eval, 'btn-outline')}
+      onClick={study.evaluate}
+      disabled={evalView.disabled}
+      aria-busy={evalView.busy}
+      aria-label="この局面を評価する"
+      title={evalView.title}
+    >
+      <span className="size-5 shrink-0 flex items-center justify-center">
+        {evalView.busy ? (
+          <span className="loading loading-spinner loading-xs" aria-hidden="true" />
+        ) : (
+          <CpuChipIcon />
+        )}
+      </span>
+      <span className="hidden md:inline">評価</span>
+    </button>
   );
 }

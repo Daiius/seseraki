@@ -16,6 +16,7 @@ export function StudyPanel({
   canTogglePromotion,
   lastMovePromoted,
   onReset,
+  resetLabel = '棋譜に戻る',
   onToggleTurn,
   onTogglePromotion,
 }: {
@@ -28,6 +29,8 @@ export function StudyPanel({
   /** 直前の手が今「成った形」か（ボタンの文言） */
   lastMovePromoted: boolean;
   onReset: () => void;
+  /** 戻る先の名前（棋譜詳細は「棋譜に戻る」・出題の解答後は「手順に戻る」。prd/13 §7.12） */
+  resetLabel?: string;
   onToggleTurn: () => void;
   onTogglePromotion: () => void;
 }) {
@@ -66,8 +69,8 @@ export function StudyPanel({
           //    手番・成と同じ見た目に揃える（`btn-ghost` から変更）
           className={clsx(btn.icon, 'btn-outline')}
           onClick={onReset}
-          aria-label="棋譜に戻る"
-          title="棋譜に戻る（検討を捨てる）"
+          aria-label={resetLabel}
+          title={`${resetLabel}（検討を捨てる）`}
         >
           <ArrowUturnLeftIcon />
         </button>

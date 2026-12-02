@@ -48,10 +48,13 @@ import {
   missLine,
   revealLines,
   selectLine,
+  stepCursor,
   type ReplayCursor,
   type ReplayLine,
 } from '../lib/drillReplay';
 import { moveDestination } from '../lib/usi';
+import { StudyBoard, type KeyboardNav } from './StudyBoard';
+import type { NavAction } from '../lib/keyboardNav';
 
 /*
   出題の解く画面（prd/13 §7.1・§7.6）。`routes/drills.tsx` から切り出した。
@@ -180,7 +183,29 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
   function moveReplay(next: ReplayCursor) {
     if (replayOwner) setReplay({ of: replayOwner, cursor: next });
   }
-  useReplayKeys(lines, cursor, moveReplay);
+  // 解答後のキーは検討盤（`StudyBoard`）が 1 本で受ける（検討中は undo / redo、そうでなければ下の `replayNav`。prd/13 §7.12）
+  useReplayKeys(reveal ? [] : lines, cursor, moveReplay);
+  /** 解答後、検討していないときのキー（手順の再生を送る） */
+  const replayStep = (action: NavAction) => () => {
+    const next = stepCursor(lines, cursor, action);
+    if (next) moveReplay(next);
+  };
+  const replayNav: KeyboardNav = {
+    back: replayStep('back'),
+    forward: replayStep('forward'),
+    first: replayStep('first'),
+    last: replayStep('last'),
+  };
+  /**
+   * 解答後に手順を叩いた回数。🔒 **手順を叩いたら検討を捨ててその手順の再生へ戻る**（prd/13 §7.12）——
+   * いま再生している手順を叩いても位置は変わらないので、検討盤の起点の鍵にこれを混ぜて作り直させる
+   */
+  const [studyEpoch, setStudyEpoch] = useState(0);
+  function selectRevealLine(index: number) {
+    const next = selectLine(lines, cursor, index);
+    if (next) moveReplay(next);
+    setStudyEpoch((n) => n + 1);
+  }
   /**
    * 間違えた手の咎め筋を、解いている局面から離れて再生している。🔒 **盤を叩いたら解いている局面へ戻す**
    * （その叩きでは駒を選ばない。prd/13 §7.9）
@@ -420,36 +445,57 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
         )}
       </div>
 
-      {/*
-        咎め筋の再生で解いている局面から離れている間は、盤・駒台（相手側・空の駒台も）のどこを叩いても解いている局面へ戻す。
-        叩いた操作は盤に届けない（駒を選ばない。prd/13 §7.9）
-      */}
-      <div
-        onClickCapture={
-          replayingAway
-            ? (e) => {
-                e.stopPropagation();
-                e.preventDefault();
-                backToSolving();
-              }
-            : undefined
-        }
-      >
-        <BoardWithHands
-          state={replayed?.state ?? state}
+      {reveal ? (
+        /*
+          解答後は盤が検討盤になる（prd/13 §7.12）。盤に出ている局面（再生中ならその手数）から自由に編集でき、
+          「評価する」で読ませられる。起点は再生の位置で、送りの行は検討中だけ検討の操作に切り替わる（棋譜詳細と同じ）。
+          🔒 盤の器は解く前と同じ（`boardLayout` を空に）——解いた瞬間に盤が動かないように
+        */
+        <StudyBoard
+          baseState={replayed?.state ?? state!}
+          baseKey={`${studyEpoch}:${cursor ? `${cursor.line}:${cursor.position}` : '-'}`}
+          baseLastMoveTo={replayed?.lastMove ? moveDestination(replayed.lastMove) : null}
           flipped={flipped}
-          lastMoveTo={replayed?.lastMove ? moveDestination(replayed.lastMove) : null}
-          selection={replayed ? null : session?.selection}
-          onSquareClick={reveal ? undefined : onSquare}
-          destinations={replayed ? null : selectionDestinations(session)}
-          promotionChoice={replayed ? null : pickerOf(session, choose, cancelChoice)}
-          // 叩けるのは解いている側（下）の駒台だけ。相手の駒台は表示専用
-          onHandPieceClick={(side) => (side === bottomSide && !reveal && !judging ? onHand : undefined)}
-        />
-      </div>
+          keyboardNav={replayNav}
+          resetLabel="手順に戻る"
+          boardLayout={{}}
+        >
+          {(controls) => <ReplayControls lines={lines} cursor={cursor} onMove={moveReplay} study={controls} />}
+        </StudyBoard>
+      ) : (
+        <>
+          {/*
+            咎め筋の再生で解いている局面から離れている間は、盤・駒台（相手側・空の駒台も）のどこを叩いても解いている局面へ戻す。
+            叩いた操作は盤に届けない（駒を選ばない。prd/13 §7.9）
+          */}
+          <div
+            onClickCapture={
+              replayingAway
+                ? (e) => {
+                    e.stopPropagation();
+                    e.preventDefault();
+                    backToSolving();
+                  }
+                : undefined
+            }
+          >
+            <BoardWithHands
+              state={replayed?.state ?? state}
+              flipped={flipped}
+              lastMoveTo={replayed?.lastMove ? moveDestination(replayed.lastMove) : null}
+              selection={replayed ? null : session?.selection}
+              onSquareClick={onSquare}
+              destinations={replayed ? null : selectionDestinations(session)}
+              promotionChoice={replayed ? null : pickerOf(session, choose, cancelChoice)}
+              // 叩けるのは解いている側（下）の駒台だけ。相手の駒台は表示専用
+              onHandPieceClick={(side) => (side === bottomSide && !judging ? onHand : undefined)}
+            />
+          </div>
 
-      {/* 手順の再生の送り（棋譜再生画面の ≪ ◀ ▶ ≫ と同じ並び。prd/13 §7.9） */}
-      {lines.length > 0 && <ReplayControls lines={lines} cursor={cursor} onMove={moveReplay} />}
+          {/* 手順の再生の送り（棋譜再生画面の ≪ ◀ ▶ ≫ と同じ並び。prd/13 §7.9） */}
+          {lines.length > 0 && <ReplayControls lines={lines} cursor={cursor} onMove={moveReplay} />}
+        </>
+      )}
 
       {error && <p className="text-error text-sm">{error}</p>}
       {/*
@@ -544,10 +590,7 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
           base={base!}
           lines={lines}
           cursor={cursor}
-          onSelectLine={(index) => {
-            const next = selectLine(lines, cursor, index);
-            if (next) moveReplay(next);
-          }}
+          onSelectLine={selectRevealLine}
           mode={mode}
           onNext={onNext}
         />

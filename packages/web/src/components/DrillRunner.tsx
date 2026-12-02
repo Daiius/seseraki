@@ -55,6 +55,7 @@ import {
 import { moveDestination } from '../lib/usi';
 import { StudyBoard, type KeyboardNav } from './StudyBoard';
 import type { NavAction } from '../lib/keyboardNav';
+import { useThresholds } from '../lib/thresholds';
 
 /*
   出題の解く画面（prd/13 §7.1・§7.6）。`routes/drills.tsx` から切り出した。
@@ -72,6 +73,11 @@ interface Miss {
 
 export function DrillRunner({ initial, search }: { initial: SolveData; search: DrillsSearch }) {
   const { scoring } = useDrillScoring();
+  /**
+   * 悪手判定の閾値（設定ページ。prd/05 §2.5）。解答後の検討盤の直前の手の採点に使う——棋譜詳細の検討盤と同じ基準にする（prd/13 §7.12）。
+   * ⚠ 出題の抽出（server の `DRILL_BLUNDER_CP`）・採点の許容差（`scoring`）とは別のつまみ（prd/13 §8）
+   */
+  const { thresholds } = useThresholds();
   const assignee = useAnalysisAssignee();
   const enginePhase = useBrowserAnalysisState().phase;
   const engineLoading = enginePhase === 'loading';
@@ -459,6 +465,7 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
           keyboardNav={replayNav}
           resetLabel="手順に戻る"
           boardLayout={{}}
+          thresholds={thresholds}
         >
           {(controls) => <ReplayControls lines={lines} cursor={cursor} onMove={moveReplay} study={controls} />}
         </StudyBoard>

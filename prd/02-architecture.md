@@ -208,7 +208,7 @@
   - `paths` の一覧は workflow の起動条件の 1 か所だけにあり、job「promote」は main の先頭のそれを読む
 - main を選んだ手動起動（workflow_dispatch）は、main の先頭ではなく T を checkout して作り、T の `<40 桁の SHA>` のタグを付け直す（`GIT_COMMIT` も T）。
   ベースイメージ（`node:24-slim`・distroless の `nodejs24`。どちらも浮動のタグ）だけを新しくして作り直すための起動で、Node.js のセキュリティリリースのときに
-  所有者のデプロイの仕組み（cordibis）が起動する。main の先頭を作っても job「promote」は T のタグを先に見るので、本番に届かない。
+  所有者のデプロイの仕組みが起動する。main の先頭を作っても job「promote」は T のタグを先に見るので、本番に届かない。
   作り直すと T のタグのダイジェストが変わるので、job「promote」が `latest` を動かし、本番が入れ替わる（中身が同じでも `BUILD_TIME` が変わるので入れ替わる）。
   T は job「promote」と同じ求め方（main の先頭の workflow の印の間の `paths`）。作ったコミットは実行の Summary に出る。
   main 以外の枝の手動起動は今までどおり、その枝の先頭を作る。

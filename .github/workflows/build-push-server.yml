@@ -54,7 +54,60 @@ jobs:
       packages: write
 
     steps:
+      # main を選んだ手動起動では、下の step が T を求めるので、履歴を全部取る（ほかの回は今までどおり浅い取得）。
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: ${{ (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && '0' || '1' }}
+
+      # 作るコミットを決める。ふつうはこの回のコミット（push の回と、main 以外の枝の手動起動は今までどおり）。
+      # main を選んだ手動起動では、main の先頭ではなく、latest が指すべき版 T を checkout して作り、T の SHA のタグを付け直す。
+      # ベースイメージ（浮動のタグ）だけを新しくして作り直すための起動（Node.js のセキュリティリリースのとき。所有者のデプロイの仕組みが起動する）で、
+      # main の先頭を作っても、promote は T のタグを先に見るので、本番に届かない。T のタグを作り直せばダイジェストが変わり、promote が latest を動かす。
+      # T の求め方は job「promote」と同じ（この回のコミットの workflow の印の間の paths に、first-parent の履歴で当たる最後のコミット）。
+      # T を求められないときは、作らずに失敗で終える。作ったコミットは Summary に出す。
+      - name: Resolve the commit to build
+        id: target
+        env:
+          EVENT: ${{ github.event_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          WORKFLOW_FILE: .github/workflows/build-push-server.yml
+        run: |
+          set -u
+          note() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          fail() { note "作らない（失敗）: $1"; exit 1; }
+          if [ "$EVENT" != workflow_dispatch ] || [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            note "作るコミット: $GITHUB_SHA（この回のコミット）"
+            exit 0
+          fi
+          if [ "$(git rev-parse --is-shallow-repository)" != false ]; then
+            fail "履歴が浅く、T を求められない"
+          fi
+          if ! wf=$(git show "$GITHUB_SHA:$WORKFLOW_FILE"); then
+            fail "$GITHUB_SHA に $WORKFLOW_FILE が無い"
+          fi
+          if [ "$(grep -c '^ *# >>> server-paths$' <<<"$wf")" != 1 ] ||
+             [ "$(grep -c '^ *# <<< server-paths$' <<<"$wf")" != 1 ]; then
+            fail "paths の一覧の印（server-paths）が見つからない"
+          fi
+          specs=()
+          while IFS= read -r line; do
+            t="${line#"${line%%[![:space:]]*}"}"
+            case "$t" in
+              ''|'#'*) ;;
+              '- '*) specs+=(":(glob)${t#- }") ;;
+              *) fail "paths の一覧に読めない行がある: $t" ;;
+            esac
+          done < <(sed -n '/^ *# >>> server-paths$/,/^ *# <<< server-paths$/p' <<<"$wf")
+          if [ "${#specs[@]}" -eq 0 ]; then
+            fail "paths の一覧が空"
+          fi
+          if ! T=$(git log -1 --first-parent --format=%H "$GITHUB_SHA" -- "${specs[@]}") || [ -z "$T" ]; then
+            fail "main で paths に当たる最後のコミットを求められない"
+          fi
+          git checkout --quiet --detach "$T"
+          echo "sha=$T" >> "$GITHUB_OUTPUT"
+          note "作るコミット: T=$T（main を選んだ手動起動。latest が指すべき版を作り直す。main の先頭は $GITHUB_SHA）"
 
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
@@ -73,10 +126,11 @@ jobs:
           file: packages/server/Dockerfile.prod
           push: true
           # ここで push するのは `<40 桁の SHA>`（固定参照用）だけ。`latest` は、この回のあとの job「promote」が、main に突き合わせて動かす。
-          tags: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          # SHA は上の step が決めたコミット（ふつうはこの回のコミット。main を選んだ手動起動では T）。
+          tags: ${{ env.IMAGE_NAME }}:${{ steps.target.outputs.sha }}
           # checkout したままのツリーからビルドするので dirty は常に false。
           build-args: |
-            GIT_COMMIT=${{ github.sha }}
+            GIT_COMMIT=${{ steps.target.outputs.sha }}
             BUILD_TIME=${{ steps.buildtime.outputs.value }}
             GIT_DIRTY=false
 

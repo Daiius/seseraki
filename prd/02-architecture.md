@@ -156,7 +156,7 @@
     **server のイメージは `--build-arg GIT_COMMIT=$(git rev-parse HEAD)` などを付けてビルドする**
     （ほかに `BUILD_TIME`（`date -u +%Y-%m-%dT%H:%M:%SZ`）・`GIT_DIRTY`（`true` / `false`））。付けなければ `unknown`。
     dev の Dockerfile と compose は渡さない（`unknown`）。
-    Actions のビルド（`.github/workflows/build-push-server.yml`）も同じ引数を渡す（`GIT_COMMIT` は `github.sha`・`GIT_DIRTY` は常に `false`）。
+    Actions のビルド（`.github/workflows/build-push-server.yml`）も同じ引数を渡す（`GIT_COMMIT` は作ったコミット（ふつうは `github.sha`。main を選んだ手動起動では §5.1 の T）・`GIT_DIRTY` は常に `false`）。
   - 設定ページの隅に、web と server の版（短い SHA・ビルド日時。dirty なら `*`）を小さく出す。
 - **ブラウザ解析のエンジンと評価関数**（決定・2026-10-14。**ビルドと web への同梱は実装済み・本番の配信の設定も済み（2026-10-15）**。[14](./14-multi-user.md) §5.5）:
   - エンジン（WASM）は `packages/engine-wasm` でビルドする（`pnpm engine:build`。`packages/engine-wasm/dist/engine/` に
@@ -206,6 +206,12 @@
     古い回の再実行でも `latest` は戻らず、待っていた回が取り消されても、生き残った回がより新しい main で同じ突き合わせをする。
     ビルドの job は並んで走ってよい（同じコミットの重複だけ直列）。main 以外の枝の回では、この job は走らない
   - `paths` の一覧は workflow の起動条件の 1 か所だけにあり、job「promote」は main の先頭のそれを読む
+- main を選んだ手動起動（workflow_dispatch）は、main の先頭ではなく T を checkout して作り、T の `<40 桁の SHA>` のタグを付け直す（`GIT_COMMIT` も T）。
+  ベースイメージ（`node:24-slim`・distroless の `nodejs24`。どちらも浮動のタグ）だけを新しくして作り直すための起動で、Node.js のセキュリティリリースのときに
+  所有者のデプロイの仕組みが起動する。main の先頭を作っても job「promote」は T のタグを先に見るので、本番に届かない。
+  作り直すと T のタグのダイジェストが変わるので、job「promote」が `latest` を動かし、本番が入れ替わる（中身が同じでも `BUILD_TIME` が変わるので入れ替わる）。
+  T は job「promote」と同じ求め方（main の先頭の workflow の印の間の `paths`）。作ったコミットは実行の Summary に出る。
+  main 以外の枝の手動起動は今までどおり、その枝の先頭を作る。
 - 🔒 **順序を守るのは、マージする人とエージェント。** 仕組みの側にマイグレーションで止める関所は無い（所有者の方針。2026-11-18）。
   - マイグレーション・環境変数の追加・デプロイ前後の手作業（後処理の一括処理など）を伴う PR は、マージの前に所有者と段取りを決める。
     エージェントは勝手にマージしない。seseraki で具体的に何が当たるかは [AGENTS.md](../AGENTS.md) の冒頭の節。

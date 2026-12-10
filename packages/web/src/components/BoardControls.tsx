@@ -61,21 +61,17 @@ export function BoardControls({
   study,
   moveIndex,
   totalMoves,
-  branchActive,
   onGoTo,
   onFlip,
 }: {
   study: StudyControls;
   moveIndex: number;
   totalMoves: number;
-  /** 分岐（読み筋）を辿っている最中か。端でも「本筋へ復帰」があるので押せる */
-  branchActive: boolean;
-  /** 棋譜の手数を動かす（本筋へ復帰も兼ねる） */
+  /** スライダーで棋譜の手数を動かす（本筋へ復帰も兼ねる） */
   onGoTo: (moveIndex: number) => void;
   onFlip: () => void;
 }) {
-  const atStart = !branchActive && moveIndex === 0;
-  const atEnd = !branchActive && moveIndex === totalMoves;
+  // ◀ ▶ ≪ ≫ はキーと同じ振り分け（`study.nav`。分岐中は分岐の中を動く。決定・2026-12-10）
   const { displaySize } = useDisplaySize();
   const btn = controlButtonsOf(displaySize.controlSize);
   // 見た目の判断（disabled / busy / title）は純関数（`lib/evaluateButton.ts`）に切り出してある
@@ -84,16 +80,16 @@ export function BoardControls({
     <div className="flex items-center gap-2 max-w-3xl no-tap-select">
       <button
         className={clsx(btn.icon, 'btn-outline')}
-        onClick={study.studying ? study.undoAll : () => onGoTo(0)}
-        disabled={study.studying ? !study.canUndo : atStart}
+        onClick={() => study.nav('first')}
+        disabled={!study.canNav('first')}
         title={study.studying ? '検討の最初へ (Home)' : '最初へ (Home)'}
       >
         <ChevronDoubleLeftIcon />
       </button>
       <button
         className={clsx(btn.iconFlex, 'btn-outline')}
-        onClick={study.studying ? study.undo : () => onGoTo(Math.max(0, moveIndex - 1))}
-        disabled={study.studying ? !study.canUndo : atStart}
+        onClick={() => study.nav('back')}
+        disabled={!study.canNav('back')}
         title={study.studying ? '検討を1手戻す (←)' : '戻る (←)'}
       >
         <ChevronLeftIcon />
@@ -104,25 +100,23 @@ export function BoardControls({
         max={totalMoves}
         value={moveIndex}
         onChange={(e) => onGoTo(Number(e.target.value))}
-        // 検討中は棋譜の手数を動かさない（検討の出口は「棋譜に戻る」だけ）
-        disabled={study.studying}
+        // 検討中は棋譜の手数を動かさない（検討の出口は「棋譜に戻る」だけ）。読み筋の再生中も止める（◀ ▶ と同じ）
+        disabled={study.studying || study.replaying}
         className="range range-sm flex-1 hidden md:block"
         aria-label="手数"
       />
       <button
         className={clsx(btn.iconFlex, 'btn-outline')}
-        onClick={
-          study.studying ? study.redo : () => onGoTo(Math.min(totalMoves, moveIndex + 1))
-        }
-        disabled={study.studying ? !study.canRedo : atEnd}
+        onClick={() => study.nav('forward')}
+        disabled={!study.canNav('forward')}
         title={study.studying ? '戻したのをやり直す (→)' : '進む (→)'}
       >
         <ChevronRightIcon />
       </button>
       <button
         className={clsx(btn.icon, 'btn-outline')}
-        onClick={study.studying ? study.redoAll : () => onGoTo(totalMoves)}
-        disabled={study.studying ? !study.canRedo : atEnd}
+        onClick={() => study.nav('last')}
+        disabled={!study.canNav('last')}
         title={study.studying ? '検討の最後へ (End)' : '最後へ (End)'}
       >
         <ChevronDoubleRightIcon />

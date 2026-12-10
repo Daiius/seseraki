@@ -163,7 +163,6 @@ function StudyCase({
             study={study}
             moveIndex={0}
             totalMoves={KIFU_MOVES.length}
-            branchActive={false}
             onGoTo={() => {}}
             onFlip={() => {}}
           />

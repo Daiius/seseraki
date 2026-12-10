@@ -41,19 +41,22 @@ import { drillRound } from '../lib/drillRound';
 import { RoundBar } from './DrillRoundBar';
 import { refreshDaily } from '../lib/drillDaily';
 import { Result, type Shown } from './DrillResult';
-import { ReplayControls, ReplayLines, useReplayKeys } from './DrillReplay';
+import { ReplayControls, ReplayLines, type ReplayNav } from './DrillReplay';
+import { routeNav, type NavInput } from '../lib/boardNav';
+import { useNavKeys } from '../lib/useNavKeys';
 import {
   cursorState,
   initialCursor,
   missLine,
   revealLines,
   selectLine,
+  canStep,
   stepCursor,
   type ReplayCursor,
   type ReplayLine,
 } from '../lib/drillReplay';
 import { moveDestination } from '../lib/usi';
-import { StudyBoard, type KeyboardNav } from './StudyBoard';
+import { StudyBoard, type BaseNav } from './StudyBoard';
 import type { NavAction } from '../lib/keyboardNav';
 import { useThresholds } from '../lib/thresholds';
 
@@ -189,22 +192,37 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
   function moveReplay(next: ReplayCursor) {
     if (replayOwner) setReplay({ of: replayOwner, cursor: next });
   }
-  // 解答後のキーは検討盤（`StudyBoard`）が 1 本で受ける（検討中は undo / redo、そうでなければ下の `replayNav`。prd/13 §7.12）
-  useReplayKeys(reveal ? [] : lines, cursor, moveReplay);
-  /** 解答後、検討していないときのキー（手順の再生を送る） */
-  const replayStep = (action: NavAction) => () => {
+  /** 手順の再生を 1 回送る */
+  const replayGo = (action: NavAction) => {
     const next = stepCursor(lines, cursor, action);
     if (next) moveReplay(next);
   };
-  const replayNav: KeyboardNav = {
-    back: replayStep('back'),
-    forward: replayStep('forward'),
-    first: replayStep('first'),
-    last: replayStep('last'),
+  /** 解答後、検討していないときの手送り（手順の再生。ボタンとキーは検討盤（`StudyBoard`）が `routeNav` で振り分ける。prd/13 §7.12） */
+  const replayNav: BaseNav = { can: (action) => canStep(lines, cursor, action), go: replayGo };
+  /**
+   * 解く前の手送り（不正解の後の手順の再生）。🔒 **検討盤と同じ振り分け**（`routeNav`。決定・2026-12-10）——
+   * 成 / 不成の選択待ちなら、送りの行・← → Home End・Escape のどれもその手の取り消し
+   */
+  const drillRoute = (input: NavInput) =>
+    routeNav({ studying: false, replaying: false, choosing, canUndo: false, canRedo: false }, input, replayNav.can);
+  const drillNav: ReplayNav = {
+    studying: false,
+    canNav: (action) => drillRoute(action) !== null,
+    nav: (input) => {
+      const route = drillRoute(input);
+      if (route?.kind === 'cancelChoice') cancelChoice();
+      else if (route?.kind === 'base') replayGo(route.action);
+    },
   };
+  // 解答後のキーは検討盤（`StudyBoard`）が 1 本で受ける
+  useNavKeys(!reveal && (lines.length > 0 || choosing), (input) => {
+    const handled = drillRoute(input) !== null;
+    drillNav.nav(input);
+    return handled;
+  });
   /**
    * 解答後に手順を叩いた回数。🔒 **手順を叩いたら検討を捨ててその手順の再生へ戻る**（prd/13 §7.12）——
-   * いま再生している手順を叩いても位置は変わらないので、検討盤の起点の鍵にこれを混ぜて作り直させる
+   * いま再生している手順を叩いても位置は変わらないので、これを検討盤の `discardKey` に渡して作り直させる（検討中でも捨てる）
    */
   const [studyEpoch, setStudyEpoch] = useState(0);
   function selectRevealLine(index: number) {
@@ -328,6 +346,8 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
     if (!practice) noteRecorded(step.result.verdict);
     setSession(sessionOf(drill, line));
     setMiss(null);
+    // エンジン準備待ちで残していた手は捨てた（上の `cancelChoice` と確定した手順で諦める）。待ちの印も消す
+    setUngradableAt(null);
     setReveal({ ...step.result, practice, recorded: nextRecorded, played: line });
   }
 
@@ -459,15 +479,16 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
         */
         <StudyBoard
           baseState={replayed?.state ?? state!}
-          baseKey={`${studyEpoch}:${cursor ? `${cursor.line}:${cursor.position}` : '-'}`}
+          baseKey={cursor ? `${cursor.line}:${cursor.position}` : '-'}
+          discardKey={String(studyEpoch)}
           baseLastMoveTo={replayed?.lastMove ? moveDestination(replayed.lastMove) : null}
           flipped={flipped}
-          keyboardNav={replayNav}
+          baseNav={replayNav}
           resetLabel="手順に戻る"
           boardLayout={{}}
           thresholds={thresholds}
         >
-          {(controls) => <ReplayControls lines={lines} cursor={cursor} onMove={moveReplay} study={controls} />}
+          {(controls) => <ReplayControls lines={lines} cursor={cursor} navigation={controls} study={controls} />}
         </StudyBoard>
       ) : (
         <>
@@ -500,7 +521,7 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
           </div>
 
           {/* 手順の再生の送り（棋譜再生画面の ≪ ◀ ▶ ≫ と同じ並び。prd/13 §7.9） */}
-          {lines.length > 0 && <ReplayControls lines={lines} cursor={cursor} onMove={moveReplay} />}
+          {lines.length > 0 && <ReplayControls lines={lines} cursor={cursor} navigation={drillNav} />}
         </>
       )}
 
@@ -571,7 +592,8 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
             <button
               type="button"
               className="btn btn-xs btn-ghost ms-auto"
-              onClick={() => setConfirmGiveUp(true)}
+              // 成 / 不成の選択待ちなら、まずその手の取り消し（ほかの操作と同じ振り替え。決定・2026-12-10）
+              onClick={() => (choosing ? cancelChoice() : setConfirmGiveUp(true))}
             >
               答えを見る
             </button>

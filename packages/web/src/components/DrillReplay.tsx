@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import clsx from 'clsx';
 import {
   ChevronDoubleLeftIcon,
@@ -9,8 +9,8 @@ import {
 import { PvLine } from './CandidateLine';
 import { useDisplaySize } from '../lib/displaySize';
 import { controlButtonsOf } from '../lib/touchTargets';
-import { isNavIgnored, navActionOf, type NavAction } from '../lib/keyboardNav';
-import { canStep, lineTexts, stepCursor, type ReplayCursor, type ReplayLine } from '../lib/drillReplay';
+import type { NavAction } from '../lib/keyboardNav';
+import { lineTexts, type ReplayCursor, type ReplayLine } from '../lib/drillReplay';
 import { EvaluateButton } from './BoardControls';
 import type { StudyControls } from './StudyBoard';
 
@@ -22,51 +22,46 @@ import type { StudyControls } from './StudyBoard';
   出題の再生には要らない
 */
 
+/** 送りの行が使う手送りの口（検討盤の `StudyControls`、または出題の解く前に `DrillRunner` が作るもの） */
+export type ReplayNav = Pick<StudyControls, 'studying' | 'nav' | 'canNav'>;
+
 /**
  * 盤の下の送りの行（≪ ◀ n/N ▶ ≫）。再生に入っていなければ位置を `–` にする。
  *
- * 解答後は盤が検討盤になる（prd/13 §7.12）ので、`study` を渡すと**棋譜詳細のコントローラー行と同じ切り替え**をする:
- * 検討中は ≪ ◀ ▶ ≫ が検討の起点・undo・redo・最後へになり（位置は「検討」）、行の右端に「評価する」を常に置く
+ * 🔒 **ボタンの意味は `navigation`（`routeNav`）が決める**——キーと同じ振り分けで、成 / 不成の選択待ちなら取り消し、
+ * 検討中は検討の起点・undo・redo・最後へ（位置は「検討」）、それ以外は手順の再生（決定・2026-12-10）。
+ * 解答後は盤が検討盤になる（prd/13 §7.12）ので `study` を渡し、行の右端に「評価する」を常に置く
  */
 export function ReplayControls({
   lines,
   cursor,
-  onMove,
+  navigation,
   study,
 }: {
   lines: readonly ReplayLine[];
   cursor: ReplayCursor | null;
-  onMove: (next: ReplayCursor) => void;
+  navigation: ReplayNav;
   /** 解答後の検討の操作（解く前・詰将棋の途中の間違いの再生では渡さない） */
   study?: StudyControls;
 }) {
   const { displaySize } = useDisplaySize();
   const btn = controlButtonsOf(displaySize.controlSize);
   const length = lines[cursor?.line ?? 0]?.moves.length ?? 0;
-  const studying = study?.studying ?? false;
-  /** 検討中の割り当て（`BoardControls` と同じ。成 / 不成の選択待ちの振り替えは各操作が持つ） */
-  const studyOps: Record<NavAction, { run: () => void; enabled: boolean; title: string }> | null =
-    study && studying
-      ? {
-          first: { run: study.undoAll, enabled: study.canUndo, title: '検討の最初へ (Home)' },
-          back: { run: study.undo, enabled: study.canUndo, title: '検討を1手戻す (←)' },
-          forward: { run: study.redo, enabled: study.canRedo, title: '戻したのをやり直す (→)' },
-          last: { run: study.redoAll, enabled: study.canRedo, title: '検討の最後へ (End)' },
-        }
-      : null;
-  const go = (action: NavAction) => {
-    if (studyOps) return studyOps[action].run();
-    const next = stepCursor(lines, cursor, action);
-    if (next) onMove(next);
+  const studying = navigation.studying;
+  const studyTitles: Record<NavAction, string> = {
+    first: '検討の最初へ (Home)',
+    back: '検討を1手戻す (←)',
+    forward: '戻したのをやり直す (→)',
+    last: '検討の最後へ (End)',
   };
   const button = (action: NavAction, className: string, title: string, label: string, icon: ReactNode) => (
     <button
       type="button"
       className={clsx(className, 'btn-outline')}
-      onClick={() => go(action)}
-      disabled={studyOps ? !studyOps[action].enabled : !canStep(lines, cursor, action)}
-      title={studyOps ? studyOps[action].title : title}
-      aria-label={studyOps ? studyOps[action].title.replace(/ \(.*\)$/, '') : label}
+      onClick={() => navigation.nav(action)}
+      disabled={!navigation.canNav(action)}
+      title={studying ? studyTitles[action] : title}
+      aria-label={studying ? studyTitles[action].replace(/ \(.*\)$/, '') : label}
     >
       {icon}
     </button>
@@ -83,28 +78,6 @@ export function ReplayControls({
       {study && <EvaluateButton study={study} />}
     </div>
   );
-}
-
-/** ← → Home End で再生を送る（棋譜側と同じキー・同じ除外。`lib/keyboardNav.ts`）。手順が無い間は何もしない */
-export function useReplayKeys(
-  lines: readonly ReplayLine[],
-  cursor: ReplayCursor | null,
-  onMove: (next: ReplayCursor) => void,
-) {
-  useEffect(() => {
-    if (lines.length === 0) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isNavIgnored(e)) return;
-      const action = navActionOf(e.key);
-      if (action === null) return;
-      // ページのスクロールを起こさない
-      e.preventDefault();
-      const next = stepCursor(lines, cursor, action);
-      if (next) onMove(next);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [lines, cursor, onMove]);
 }
 
 /**

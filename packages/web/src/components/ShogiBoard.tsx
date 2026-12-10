@@ -23,6 +23,8 @@ import {
   toSenteEval,
 } from '../lib/usi';
 import { displayOf, evalMoveNumberOf } from '../lib/kifuView';
+import { kifuBranchBack, kifuBranchForward, kifuNavMove, type KifuNavMove } from '../lib/boardNav';
+import type { NavAction } from '../lib/keyboardNav';
 import { StudyBoard } from './StudyBoard';
 import type { StudySession } from '../lib/study';
 import { BoardControls } from './BoardControls';
@@ -123,13 +125,6 @@ export function ShogiBoard({ usiMoves, positions, analyses, sente, gote, subject
       });
   };
 
-  // 本筋を 1 手単位で動かす共通口（キーボード操作・盤面の左右タップ）。
-  // 端での操作は局面が動かないので何もしない（goToMain は開いている候補手 details を
-  // 閉じるため、呼ぶだけで閲覧中の読み筋が消える）。分岐が残っているときは解除のため呼ぶ。
-  const navigateMain = (next: number) => {
-    if (next !== moveIndex || branchRank !== null) goToMain(next);
-  };
-
   // この局面に至った手の解析（手数の決め方は `evalMoveNumberOf`）
   const evalMoveNumber = evalMoveNumberOf(moveIndex);
   const prevAnalysis = sortedAnalyses.find((a) => a.moveNumber === evalMoveNumber);
@@ -200,47 +195,41 @@ export function ShogiBoard({ usiMoves, positions, analyses, sente, gote, subject
     ? formatScoreShort(shownScore.type, shownScore.value, shownScore.at, shownMateLine)
     : null;
 
-  const onBranchForward = (rank: number, pv: string[]) => {
-    if (branchRank === rank) {
-      setBranchDepth(Math.min(branchDepth + 1, pv.length));
-    } else {
-      setBranchRank(rank);
-      setBranchDepth(1);
-    }
-  };
-
-  const onBranchBack = (rank: number) => {
-    if (branchRank !== rank) return;
-    const next = branchDepth - 1;
-    if (next <= 0) {
-      setBranchRank(null);
-      setBranchDepth(0);
-    } else {
-      setBranchDepth(next);
-    }
-  };
-
   /**
-   * キーボードでの棋譜の手送り（prd/05 §2.1）。`←` `→` で 1 手戻る / 進む、
-   * `Home` `End` で最初 / 最後へ。分岐中の `←` `→` は分岐内を移動し、
-   * 先頭で戻ると本筋へ復帰する（`Home` `End` は常に本筋）。
+   * 棋譜の手送り（prd/05 §2.1）。◀ ▶ ≪ ≫ と ← → Home End は同じ意味（`lib/boardNav.ts` の `kifuNavMove`。決定・2026-12-10）:
+   * 1 手戻る / 進む、最初 / 最後へ。分岐中の ◀ ▶ は分岐内を移動し、先頭で戻ると本筋へ復帰する（≪ ≫ は常に本筋）。
    *
    * 🔴 **window のリスナは `StudyBoard` が 1 本だけ張る**（prd/12 §3.1・決定 2026-08-28）。
-   * 検討中は同じキーが undo / redo になるため、切り替えは検討状態を持つ側に置く。
+   * 検討中は同じボタン・キーが undo / redo になるため、切り替えは検討状態を持つ側に置く（`routeNav`）。
    * ここは「検討していないときに何をするか」だけを渡す。
    */
-  const keyboardNav = {
-    back: () => {
-      if (branchActive && branchRank !== null) onBranchBack(branchRank);
-      else navigateMain(Math.max(0, moveIndex - 1));
-    },
-    forward: () => {
-      if (branchActive && branchRank !== null && branchPv) onBranchForward(branchRank, branchPv);
-      else navigateMain(Math.min(totalMoves, moveIndex + 1));
-    },
-    first: () => navigateMain(0),
-    last: () => navigateMain(totalMoves),
+  const navState = { moveIndex, branchRank, branchDepth: storedBranchDepth };
+  const navCtx = { totalMoves, branchPvLength: branchPv && branchPv.length > 0 ? branchPv.length : null };
+  /** 手送りの結果を state へ（本筋へ移るなら `goToMain`。分岐の中なら順位と深さだけ） */
+  const applyNav = (move: KifuNavMove | null) => {
+    if (move === null) return;
+    switch (move.kind) {
+      case 'main':
+        return goToMain(move.moveIndex);
+      case 'branch':
+        setBranchRank(move.rank);
+        setBranchDepth(move.depth);
+        return;
+    }
   };
+  const baseNav = {
+    can: (action: NavAction) => kifuNavMove(navState, navCtx, action) !== null,
+    go: (action: NavAction) => applyNav(kifuNavMove(navState, navCtx, action)),
+  };
+
+  const onBranchForward = (rank: number, pv: string[]) =>
+    applyNav(kifuBranchForward(navState, rank, pv.length));
+
+  const onBranchBack = (rank: number) => {
+    const pv = prevAnalysis?.candidates.find((c) => c.rank === rank)?.pv ?? [];
+    applyNav(kifuBranchBack(navState, rank, pv.length));
+  };
+
 
   return (
     <div className="flex flex-col">
@@ -266,7 +255,7 @@ export function ShogiBoard({ usiMoves, positions, analyses, sente, gote, subject
         flipped={flipped}
         sente={sente}
         gote={gote}
-        keyboardNav={keyboardNav}
+        baseNav={baseNav}
         // 🔒 直前の手の採点の色分けは**棋譜側の悪手マーカーと同じ閾値**で判定する
         //    （prd/12 §3.2・決定 2026-08-29。1 つの画面に基準を 2 つ持たない）
         thresholds={thresholds}
@@ -418,7 +407,6 @@ export function ShogiBoard({ usiMoves, positions, analyses, sente, gote, subject
         study={study}
         moveIndex={moveIndex}
         totalMoves={totalMoves}
-        branchActive={branchActive}
         onGoTo={goToMain}
         onFlip={() => setFlipped(!flipped)}
       />

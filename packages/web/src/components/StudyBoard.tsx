@@ -1,5 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { isNavIgnored, navActionOf } from '../lib/keyboardNav';
+import type { NavAction } from '../lib/keyboardNav';
+import { routeNav, shouldRecreateStudy, type NavInput, type StudyOp } from '../lib/boardNav';
+import { useNavKeys } from '../lib/useNavKeys';
 import {
   DEFAULT_THRESHOLDS,
   type BoardState,
@@ -21,7 +23,8 @@ import {
   commitReplay,
   createStudySession,
   currentState,
-  historyButtons,
+  canRedo,
+  canUndo,
   isChoosingPromotion,
   isLastMovePromoted,
   isStudying,
@@ -55,18 +58,15 @@ import { useStudyEval } from '../lib/useStudyEval';
 export interface StudyControls {
   /** 検討中か（バッジと、コントローラー行の意味の切り替え） */
   studying: boolean;
-  /** ◀ を押せるか（起点まで戻していれば false） */
-  canUndo: boolean;
-  /** ▶ を押せるか（最後まで進んでいれば false） */
-  canRedo: boolean;
-  /** ◀ 1 手戻す */
-  undo: () => void;
-  /** ▶ 戻したのをやり直す */
-  redo: () => void;
-  /** ≪ 検討の起点まで戻す（検討からは抜けない） */
-  undoAll: () => void;
-  /** ≫ 検討の最後まで進める */
-  redoAll: () => void;
+  /** 「評価する」の読み筋を再生中か（スライダーも止める） */
+  replaying: boolean;
+  /**
+   * 手送りの入力（◀ ▶ ≪ ≫ と ← → Home End・Escape）。**ボタンとキーで同じ**（`lib/boardNav.ts` の `routeNav`。
+   * 決定・2026-12-10）: 選択待ちなら取り消し、再生中は何もしない、検討中は undo / redo、それ以外は盤の持ち主の手送り
+   */
+  nav: (input: NavInput) => void;
+  /** そのボタンを押して何かが起きるか（押せないボタンは disabled） */
+  canNav: (action: NavAction) => boolean;
   /**
    * 評価する。盤に出ている局面（棋譜再生中ならその局面・棋譜側の読み筋を辿っている
    * 最中ならその分岐先・検討中なら検討局面）をエンジンに評価させる。
@@ -92,12 +92,14 @@ export interface StudyControls {
   cancelChoice: () => void;
 }
 
-/** 検討していないときのキーボード手送り（分岐移動を含む。`ShogiBoard` が渡す） */
-export interface KeyboardNav {
-  back: () => void;
-  forward: () => void;
-  first: () => void;
-  last: () => void;
+/**
+ * 検討していないときの手送り（棋譜の手送り・出題の手順の再生）。盤の持ち主が渡す。
+ * ボタンとキーのどちらからも、`StudyBoard` が `routeNav` を通してここへ流す
+ */
+export interface BaseNav {
+  /** その手送りで何かが動くか */
+  can: (action: NavAction) => boolean;
+  go: (action: NavAction) => void;
 }
 
 export interface StudyBoardProps {
@@ -125,8 +127,13 @@ export interface StudyBoardProps {
    * コントローラー行の意味が undo / redo に変わるため（prd/12 §3.1）。
    */
   children?: (controls: StudyControls) => ReactNode;
-  /** 検討していないときのキーボード手送り。省略するとキーボードは何もしない */
-  keyboardNav?: KeyboardNav;
+  /** 検討していないときの手送り（ボタンとキー）。省略すると何もしない */
+  baseNav?: BaseNav;
+  /**
+   * これが変わったら、検討中でも検討を捨てて作り直す（出題の解答後に手順を叩いた。prd/13 §7.12）。
+   * `baseKey` の変化では、検討中は捨てない（`shouldRecreateStudy`）
+   */
+  discardKey?: string;
   /**
    * 盤 + `children` + 操作パネルを**1 つの要素にまとめる**ためのクラス。
    * 呼び出し側がスクロール追従（`sticky`）のグループを作るために渡す。
@@ -207,7 +214,8 @@ export function StudyBoard({
   sente,
   gote,
   children,
-  keyboardNav,
+  baseNav,
+  discardKey = '',
   groupClassName,
   footer,
   thresholds = DEFAULT_THRESHOLDS,
@@ -220,7 +228,7 @@ export function StudyBoard({
     () => initialSession ?? createStudySession(baseState),
   );
   const [replay, setReplay] = useState<Replay | null>(null);
-  const [seenKey, setSeenKey] = useState(baseKey);
+  const [seen, setSeen] = useState({ baseKey, discardKey });
   /** 評価の要求と結果（走っている要求の番人も持つ。`lib/useStudyEval.ts`） */
   const studyEval = useStudyEval(initialEval);
   const { evalState } = studyEval;
@@ -229,8 +237,12 @@ export function StudyBoard({
   // 確認ダイアログは出さない（連打を妨げないため・検討は元々保存しない）。
   // レンダー中に捨てるのは「props が変わったら state を作り直す」定石で、
   // effect でやると **1 フレームだけ古い検討局面が見える**ため。
-  if (seenKey !== baseKey) {
-    setSeenKey(baseKey);
+  //
+  // 🔴 **検討中は、起点の変化では捨てない**（決定・2026-12-10。`lib/boardNav.ts` の `shouldRecreateStudy`）。検討中は
+  // 手送りできないので、起点が変わるのは解析の更新（読み筋が短くなる・候補が消える）だけ。検討を抜けるのは「棋譜に戻る」
+  // だけで（prd/12 §3.1）、戻った後にこの比較がもう一度効いて、その時の局面で作り直す
+  if (shouldRecreateStudy(seen, { baseKey, discardKey }, isStudying(session))) {
+    setSeen({ baseKey, discardKey });
     setSession(createStudySession(baseState));
     setReplay(null);
     // 🔴 **走っている要求もこの場で捨てる**（`reset` の中。effect の後片付けに任せると、
@@ -360,22 +372,37 @@ export function StudyBoard({
    * コントローラー行（◀ ▶ ≪ ≫）へ渡す検討の操作（prd/12 §3.1・決定 2026-08-28）。
    *
    * 🔴 **咎め筋の再生中は無効のまま**（確定の引き金にしない。prd/12 §3.2・決定 2026-09-01）。
+   * 検討を始める前の再生（「評価する」だけ押した）でも同じく無効（決定・2026-12-10。棋譜を送ると再生ごと消えていた）。
    * これらは編集ではなく**手順のカーソル移動**なので、引き金にすると ◀ は
    * 「N 手確定してから 1 手戻す」になる——**画面は 1 手戻っただけに見えるのに、手順は
    * N-1 手伸びる**。確定は「盤がその場に留まったまま自分のものになる」ことが見えて成立する
    * ので、**位置を動かす操作を引き金にしてはいけない**。⚠ 再生の ◀ ▶（候補手の中）と
    * 隣り合うため、両方が同時に効くと**並んだ矢印が別々の履歴を動かす**ことにもなる。
    */
+  const navStudy = { studying, replaying, choosing, canUndo: canUndo(session), canRedo: canRedo(session) };
+  const studyOps: Record<StudyOp, (s: StudySession) => StudySession> = { undo, redo, undoAll, redoAll };
+  /** 手送りの入力の行き先（ボタンとキーで同じ。`routeNav`） */
+  const routeOf = (input: NavInput) => routeNav(navStudy, input, (a) => baseNav?.can(a) ?? false);
+  const nav = (input: NavInput) => {
+    const route = routeOf(input);
+    if (route === null) return;
+    switch (route.kind) {
+      case 'cancelChoice':
+        return cancelChoice();
+      case 'study':
+        return edit(studyOps[route.op](session));
+      case 'base':
+        return baseNav?.go(route.action);
+    }
+  };
+
   const controls: StudyControls = {
     studying,
-    // 成 / 不成の選択待ちの間は ◀ ▶ ≪ ≫ も押せる（押したら取り消し。`guard`・`historyButtons`）
-    ...historyButtons(session, replaying),
+    replaying,
+    nav,
+    canNav: (action) => routeOf(action) !== null,
     choosing,
     cancelChoice,
-    undo: guard(() => edit(undo(session))),
-    redo: guard(() => edit(redo(session))),
-    undoAll: guard(() => edit(undoAll(session))),
-    redoAll: guard(() => edit(redoAll(session))),
     // 🔒 **`run()` の中身には触らない**（レビュー指摘 `OCL-AED22F46` / `OCL-BE4CEA52` /
     //    `OCL-17AFF653` の集積地。決定・2026-09-01。`lib/useStudyEval.ts`）。変えるのは「呼べる場所」だけ
     evaluate: guard(evaluate),
@@ -389,42 +416,18 @@ export function StudyBoard({
    *
    * - 検討中: `←` `→` が undo / redo、`Home` `End` が検討の起点 / 最後へ
    *   （コントローラー行の ◀ ▶ ≪ ≫ と同じ割り当て）
-   * - それ以外: 棋譜の手送りへ流す（分岐内の移動も `keyboardNav` が持つ）
+   * - それ以外: 盤の持ち主の手送りへ流す（分岐内の移動も `baseNav` が持つ）
+   * 振り分けはボタンと同じ `nav`（`routeNav`）を通る。
    *
    * ⚠ 入力欄（スライダー・メモ等）にフォーカスがある間と修飾キー併用時はブラウザ既定に譲る。
    * 🔒 **成 / 不成の選択待ちの間は `Escape` と手送りのキーで、その手を取り消す**（ボタンと同じ振り替え）。
    * 手送りのキーをそのまま流すと、仮に置いた手の上で undo / redo が走る。
    */
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isNavIgnored(e)) return;
-      const action = navActionOf(e.key);
-
-      if (choosing) {
-        if (e.key !== 'Escape' && action === null) return;
-        cancelChoice();
-        e.preventDefault();
-        return;
-      }
-
-      const nav: KeyboardNav | null = controls.studying
-        ? {
-            back: () => { if (controls.canUndo) controls.undo(); },
-            forward: () => { if (controls.canRedo) controls.redo(); },
-            first: () => { if (controls.canUndo) controls.undoAll(); },
-            last: () => { if (controls.canRedo) controls.redoAll(); },
-          }
-        : keyboardNav ?? null;
-      if (nav === null) return;
-
-      if (action === null) return;
-      nav[action]();
-      // ページのスクロールを起こさない
-      e.preventDefault();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [controls, keyboardNav, choosing, cancelChoice]);
+  useNavKeys(true, (input) => {
+    const handled = routeOf(input) !== null;
+    nav(input);
+    return handled;
+  });
 
   /**
    * 持ち駒を叩く口（prd/12 §3.2）。**盤上の駒と同じ 2 段選択**に揃える——

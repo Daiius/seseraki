@@ -23,7 +23,7 @@ import {
   toSenteEval,
 } from '../lib/usi';
 import { displayOf, evalMoveNumberOf } from '../lib/kifuView';
-import { kifuBranchBack, kifuBranchForward, kifuNavMove, type KifuNavMove } from '../lib/boardNav';
+import { kifuBranchBack, kifuBranchForward, kifuMainMove, kifuNavMove, type KifuNavMove, type NavVia } from '../lib/boardNav';
 import type { NavAction } from '../lib/keyboardNav';
 import { StudyBoard } from './StudyBoard';
 import type { StudySession } from '../lib/study';
@@ -196,8 +196,10 @@ export function ShogiBoard({ usiMoves, positions, analyses, sente, gote, subject
     : null;
 
   /**
-   * 棋譜の手送り（prd/05 §2.1）。◀ ▶ ≪ ≫ と ← → Home End は同じ意味（`lib/boardNav.ts` の `kifuNavMove`。決定・2026-12-10）:
-   * 1 手戻る / 進む、最初 / 最後へ。分岐中の ◀ ▶ は分岐内を移動し、先頭で戻ると本筋へ復帰する（≪ ≫ は常に本筋）。
+   * 棋譜の手送り（prd/05 §2.1。`lib/boardNav.ts`）: 1 手戻る / 進む、最初 / 最後へ。
+   * 🔒 **分岐中は、盤の ◀ ▶ ≪ ≫ が本筋を送り（1 回で分岐を抜ける。`kifuMainMove`）、← → は分岐内を移動して
+   * 先頭で戻ると本筋へ復帰する（`kifuNavMove`。Home End は常に本筋）**（決定・2026-12-11）。分岐の中を動く画面の操作は
+   * 候補手の読み筋の ◀ ▶。
    *
    * 🔴 **window のリスナは `StudyBoard` が 1 本だけ張る**（prd/12 §3.1・決定 2026-08-28）。
    * 検討中は同じボタン・キーが undo / redo になるため、切り替えは検討状態を持つ側に置く（`routeNav`）。
@@ -217,9 +219,12 @@ export function ShogiBoard({ usiMoves, positions, analyses, sente, gote, subject
         return;
     }
   };
+  /** 盤のボタンは本筋、キーは分岐の中（決定・2026-12-11） */
+  const moveOf = (action: NavAction, via: NavVia) =>
+    via === 'button' ? kifuMainMove(navState, navCtx, action) : kifuNavMove(navState, navCtx, action);
   const baseNav = {
-    can: (action: NavAction) => kifuNavMove(navState, navCtx, action) !== null,
-    go: (action: NavAction) => applyNav(kifuNavMove(navState, navCtx, action)),
+    can: (action: NavAction, via: NavVia) => moveOf(action, via) !== null,
+    go: (action: NavAction, via: NavVia) => applyNav(moveOf(action, via)),
   };
 
   const onBranchForward = (rank: number, pv: string[]) =>

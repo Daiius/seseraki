@@ -71,7 +71,7 @@ export function BoardControls({
   onGoTo: (moveIndex: number) => void;
   onFlip: () => void;
 }) {
-  // ◀ ▶ ≪ ≫ はキーと同じ振り分け（`study.nav`。分岐中は分岐の中を動く。決定・2026-12-10）
+  // ◀ ▶ ≪ ≫ は `study.nav`（キーと同じ振り分け。棋譜の分岐中は本筋を送る。決定・2026-12-11）
   const { displaySize } = useDisplaySize();
   const btn = controlButtonsOf(displaySize.controlSize);
   // 見た目の判断（disabled / busy / title）は純関数（`lib/evaluateButton.ts`）に切り出してある

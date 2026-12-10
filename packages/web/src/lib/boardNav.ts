@@ -1,9 +1,9 @@
 /**
  * 盤の手送り（◀ ▶ ≪ ≫ と ← → Home End・Escape）の振り分けと、棋譜詳細の手送り。描画に触れない純粋な部分。
  *
- * 🔒 **ボタンとキーは同じ表を引く**（決定・2026-12-10）。どちらも {@link routeNav} を通るので、
- * 「ボタンでは本筋、キーでは読み筋」のような食い違いが起きない。ボタンが押せるのは、
- * 押して何かが起きるとき（`routeNav` が null でないとき）だけ。
+ * 🔒 **ボタンとキーは同じ振り分け（{@link routeNav}）を通る**: 選択待ちの取り消し・再生中は何もしない・検討中の undo / redo は
+ * どちらも同じ。違うのは盤の持ち主の手送りだけで、棋譜詳細の分岐中は、盤の ◀ ▶ が本筋を送り（{@link kifuMainMove}）、
+ * ← → が読み筋の中を動く（{@link kifuNavMove}。決定・2026-12-11）。ボタンが押せるのは、押して何かが起きるときだけ。
  *
  * 使う側: 検討盤（`components/StudyBoard.tsx`）・棋譜詳細（`ShogiBoard.tsx`）・出題（`DrillRunner.tsx`）。
  */
@@ -80,10 +80,10 @@ export type KifuNavMove =
   | { kind: 'branch'; rank: number | null; depth: number };
 
 /**
- * 棋譜詳細の手送り 1 回ぶん（ボタンとキーで同じ。prd/05 §2.1）。動かないなら null。
+ * 棋譜詳細の**キー**の手送り 1 回ぶん（← → Home End。prd/05 §2.1）。動かないなら null。
  *
- * - 分岐を辿っている間の ◀ ▶ は分岐の中を 1 手ずつ動く。先頭で ◀ を押すと本筋へ戻る（読み筋の末尾で ▶ は何もしない）
- * - ≪ ≫ は常に本筋の端へ（分岐は解除）
+ * - 分岐を辿っている間の ← → は分岐の中を 1 手ずつ動く。先頭で ← を押すと本筋へ戻る（読み筋の末尾で → は何もしない）
+ * - Home End は常に本筋の端へ（分岐は解除）
  * - 分岐の順位だけが残っている（読み筋が解析の更新で消えた）ときは、端でも本筋へ戻せる
  *
  * `branchPvLength` は今の順位の読み筋の長さ（候補が無ければ null）。
@@ -109,6 +109,29 @@ export function kifuNavMove(
     case 'last':
       return toMain(ctx.totalMoves);
   }
+}
+
+/**
+ * 棋譜詳細の**盤のボタン**（◀ ▶ ≪ ≫）の手送り 1 回ぶん。動かないなら null。
+ *
+ * 🔒 **盤のボタンは本筋を送る**（決定・2026-12-11。他の将棋アプリと同じ感覚）。分岐を辿っている間でも本筋の ±1・端へ移り、
+ * 1 回で分岐を抜ける。読み筋の中を動くのは、候補手の読み筋の ◀ ▶（{@link kifuBranchForward} / {@link kifuBranchBack}）と
+ * ← → キー（{@link kifuNavMove}）
+ */
+export function kifuMainMove(
+  nav: KifuNavState,
+  ctx: { totalMoves: number },
+  action: NavAction,
+): KifuNavMove | null {
+  const to =
+    action === 'back'
+      ? Math.max(0, nav.moveIndex - 1)
+      : action === 'forward'
+        ? Math.min(ctx.totalMoves, nav.moveIndex + 1)
+        : action === 'first'
+          ? 0
+          : ctx.totalMoves;
+  return to !== nav.moveIndex || nav.branchRank !== null ? { kind: 'main', moveIndex: to } : null;
 }
 
 /**
@@ -146,3 +169,6 @@ export function kifuBranchBack(nav: KifuNavState, rank: number, pvLength: number
   const depth = Math.min(nav.branchDepth, pvLength);
   return depth <= 1 ? { kind: 'branch', rank: null, depth: 0 } : { kind: 'branch', rank, depth: depth - 1 };
 }
+
+/** 手送りの入力元（盤のボタンか、キーか） */
+export type NavVia = 'button' | 'key';

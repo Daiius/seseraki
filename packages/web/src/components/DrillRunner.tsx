@@ -198,26 +198,29 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
     if (next) moveReplay(next);
   };
   /** 解答後、検討していないときの手送り（手順の再生。ボタンとキーは検討盤（`StudyBoard`）が `routeNav` で振り分ける。prd/13 §7.12） */
-  const replayNav: BaseNav = { can: (action) => canStep(lines, cursor, action), go: replayGo };
+  const replayNav: BaseNav = { can: (action) => canStep(lines, cursor, action), go: (action) => replayGo(action) };
   /**
    * 解く前の手送り（不正解の後の手順の再生）。🔒 **検討盤と同じ振り分け**（`routeNav`。決定・2026-12-10）——
    * 成 / 不成の選択待ちなら、送りの行・← → Home End・Escape のどれもその手の取り消し
    */
   const drillRoute = (input: NavInput) =>
-    routeNav({ studying: false, replaying: false, choosing, canUndo: false, canRedo: false }, input, replayNav.can);
+    routeNav({ studying: false, replaying: false, choosing, canUndo: false, canRedo: false }, input, (action) =>
+      canStep(lines, cursor, action),
+    );
+  const drillGo = (input: NavInput) => {
+    const route = drillRoute(input);
+    if (route?.kind === 'cancelChoice') cancelChoice();
+    else if (route?.kind === 'base') replayGo(route.action);
+  };
   const drillNav: ReplayNav = {
     studying: false,
     canNav: (action) => drillRoute(action) !== null,
-    nav: (input) => {
-      const route = drillRoute(input);
-      if (route?.kind === 'cancelChoice') cancelChoice();
-      else if (route?.kind === 'base') replayGo(route.action);
-    },
+    nav: drillGo,
   };
   // 解答後のキーは検討盤（`StudyBoard`）が 1 本で受ける
   useNavKeys(!reveal && (lines.length > 0 || choosing), (input) => {
     const handled = drillRoute(input) !== null;
-    drillNav.nav(input);
+    drillGo(input);
     return handled;
   });
   /**

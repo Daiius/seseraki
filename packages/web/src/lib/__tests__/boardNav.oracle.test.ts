@@ -1,10 +1,11 @@
 /**
  * 棋譜詳細の盤の手送りと、検討の寿命の oracle（TanStack Oracles。実験・枝 try/oracles）。
  *
- * 手送り。◀ ▶ ≪ ≫ のボタンと ← → Home End のキーは、どの状態でも同じ意味を持つ。成 / 不成の選択待ちなら、
- * どの入力も（Escape も）その手の取り消し。読み筋の再生中は何も起きない（検討中でも、検討を始める前でも）。
- * 検討中は undo / redo。それ以外は棋譜の手送りで、分岐（候補手の読み筋）を辿っている間は分岐の中を 1 手ずつ
- * 動き、先頭で戻ると本筋へ戻る。≪ ≫ は本筋の端へ。ボタンが押せるのは、押して何かが起きるときだけ。
+ * 手送り。盤の ◀ ▶ ≪ ≫ のボタンと ← → Home End のキーは同じ振り分けを通る。成 / 不成の選択待ちなら、どの入力も
+ * （Escape も）その手の取り消し。読み筋の再生中は何も起きない（検討中でも、検討を始める前でも）。検討中は undo / redo。
+ * それ以外は棋譜の手送りで、盤のボタンは本筋を送り、分岐（候補手の読み筋）を辿っている間でも 1 回で分岐を抜ける。
+ * ← → は分岐の中を 1 手ずつ動き、先頭で戻ると本筋へ戻る（Home End は本筋の端へ）。ボタンが押せるのは、押して
+ * 何かが起きるときだけ。
  *
  * 検討の寿命。検討（駒を動かした後）は「棋譜に戻る」を押すまで残る。解析の更新で読み筋が短くなったり候補が
  * 消えたりして、棋譜側の「どこを見ているか」が変わっても捨てない。検討していなければ、検討盤は棋譜側が
@@ -112,7 +113,7 @@ interface View {
   choosing: boolean;
   replaying: boolean;
   origin: string;
-  /** 各ボタンが押せるか */
+  /** 盤の各ボタンが押せるか */
   enabled: Record<NavAction, boolean>;
 }
 
@@ -129,7 +130,7 @@ const follow = (m: M, tags: Set<string>): M => {
 const cancel = (m: M): M => ({ ...m, choosing: false, steps: m.cursor, cursor: m.cursor - 1 });
 
 /** 棋譜の手送り（表のとおり。決定・2026-12-10） */
-const kifuNav = (m: M, a: NavAction, tags: Set<string>): M | null => {
+const kifuNav = (m: M, a: NavAction, via: nav.NavVia, tags: Set<string>): M | null => {
   const d = effDepth(m);
   const active = m.rank !== null && d > 0;
   const main = (to: number): M | null => {
@@ -137,12 +138,20 @@ const kifuNav = (m: M, a: NavAction, tags: Set<string>): M | null => {
     if (to === m.mi) tags.add('nominal-branch-cleared');
     return { ...m, mi: to, rank: null, depth: 0 };
   };
+  // 盤のボタンは本筋を送る（決定・2026-12-11）
+  if (via === 'button') {
+    if (active) tags.add('branch-left-by-button');
+    const to = a === 'back' ? Math.max(0, m.mi - 1) : a === 'forward' ? Math.min(TOTAL, m.mi + 1) : a === 'first' ? 0 : TOTAL;
+    return main(to);
+  }
   if (active && (a === 'back' || a === 'forward')) tags.add('branch-stepped');
+  if (m.rank !== null && !active) tags.add('nominal-branch-key');
   switch (a) {
     case 'back':
       if (active) return d <= 1 ? { ...m, rank: null, depth: 0 } : { ...m, depth: d - 1 };
       return main(Math.max(0, m.mi - 1));
     case 'forward':
+      if (active && d >= pvOf(m, m.rank)) tags.add('branch-end');
       if (active) return d < pvOf(m, m.rank) ? { ...m, depth: d + 1 } : null;
       return main(Math.min(TOTAL, m.mi + 1));
     case 'first':
@@ -153,7 +162,7 @@ const kifuNav = (m: M, a: NavAction, tags: Set<string>): M | null => {
 };
 
 /** 押したときの次の状態。何も起きなければ null */
-const press = (m: M, input: nav.NavInput, tags: Set<string>): M | null => {
+const press = (m: M, input: nav.NavInput, via: nav.NavVia, tags: Set<string>): M | null => {
   if (m.choosing) {
     tags.add('choice-cancelled-by-nav');
     return cancel(m);
@@ -176,12 +185,12 @@ const press = (m: M, input: nav.NavInput, tags: Set<string>): M | null => {
         return { ...m, cursor: input === 'forward' ? m.cursor + 1 : m.steps - 1 };
     }
   }
-  const next = kifuNav(m, input, tags);
+  const next = kifuNav(m, input, via, tags);
   return next === null ? null : follow(next, tags);
 };
 
 const viewOf = (m: M): View => {
-  const enabled = Object.fromEntries(NAV.map((a) => [a, press(m, a, new Set()) !== null])) as Record<NavAction, boolean>;
+  const enabled = Object.fromEntries(NAV.map((a) => [a, press(m, a, 'button', new Set()) !== null])) as Record<NavAction, boolean>;
   return {
     mi: m.mi,
     rank: m.rank,
@@ -206,7 +215,7 @@ const touch = (m: M, choosing: boolean): M => {
 const stepModel = (m: M, op: Op, tags: Set<string>): M => {
   switch (op.k) {
     case 'press': {
-      const next = press(m, op.input, tags);
+      const next = press(m, op.input, op.input === 'escape' ? 'key' : op.via, tags);
       return next ?? m;
     }
     case 'branchForward':
@@ -272,7 +281,7 @@ const model = (plan: Plan): Expected => {
   for (const op of plan.ops) {
     const tags = new Set<string>();
     m = stepModel(m, op, tags);
-    if (tags.has('branch-end') && op.k === 'branchForward') m = { ...m, endedAt: op.rank };
+    if (tags.has('branch-end') && m.rank !== null) m = { ...m, endedAt: m.rank };
     tags.delete('branch-end');
     after.push({ view: viewOf(m), tags: [...tags] });
   }
@@ -282,7 +291,7 @@ const model = (plan: Plan): Expected => {
 // --- driver ---
 //
 // 画面（`ShogiBoard` + `StudyBoard`）がする組み立てをそのまま再現する: 描画ごとに `shouldRecreateStudy` を見て
-// 検討盤を作り直し、ボタンとキーは `routeNav` で振り分け、棋譜の手送りは `kifuNavMove` / 候補手一覧の
+// 検討盤を作り直し、ボタンとキーは `routeNav` で振り分け、棋譜の手送りはボタンが `kifuMainMove`・キーが `kifuNavMove`、候補手一覧の
 // `kifuBranchForward` / `kifuBranchBack` で動かす。検討の手順は長さと位置だけを持つ（中身は study.oracle が見る）。
 
 interface D {
@@ -331,15 +340,18 @@ const applyMove = (d: D, m: nav.KifuNavMove | null): D => {
   return d;
 };
 
-const route = (d: D, input: nav.NavInput) => nav.routeNav(dStudy(d), input, (a) => nav.kifuNavMove(d.kifu, dCtx(d), a) !== null);
+/** `ShogiBoard` の `moveOf` と同じ: 盤のボタンは本筋、キーは分岐の中 */
+const dMoveOf = (d: D, a: NavAction, via: nav.NavVia) =>
+  via === 'button' ? nav.kifuMainMove(d.kifu, dCtx(d), a) : nav.kifuNavMove(d.kifu, dCtx(d), a);
+const route = (d: D, input: nav.NavInput, via: nav.NavVia) =>
+  nav.routeNav(dStudy(d), input, (a) => dMoveOf(d, a, via) !== null);
 
 const dCancel = (d: D): D => ({ ...d, choosing: false, steps: d.cursor, cursor: d.cursor - 1 });
 
 const dPress = (d: D, input: nav.NavInput, via: 'button' | 'key'): D => {
   // 押せないボタンは押せない（キーは押せるが、振り分けが null なら何もしない）
-  const r = route(d, input);
+  const r = route(d, input, via);
   if (r === null) return d;
-  if (via === 'button' && input === 'escape') return d;
   switch (r.kind) {
     case 'cancelChoice':
       return dCancel(d);
@@ -356,7 +368,7 @@ const dPress = (d: D, input: nav.NavInput, via: 'button' | 'key'): D => {
       }
       return d;
     case 'base':
-      return applyMove(d, nav.kifuNavMove(d.kifu, dCtx(d), r.action));
+      return applyMove(d, dMoveOf(d, r.action, via));
   }
 };
 
@@ -411,7 +423,7 @@ const observeD = (d: D): View => ({
   choosing: d.choosing,
   replaying: d.replaying,
   origin: d.seen.baseKey,
-  enabled: Object.fromEntries(NAV.map((a) => [a, route(d, a) !== null])) as Record<NavAction, boolean>,
+  enabled: Object.fromEntries(NAV.map((a) => [a, route(d, a, 'button') !== null])) as Record<NavAction, boolean>,
 });
 
 const driver = (plan: Plan, observe: (checkpoint: string, value: unknown) => void) => {
@@ -439,7 +451,7 @@ const driver = (plan: Plan, observe: (checkpoint: string, value: unknown) => voi
 
 // --- check ---
 
-const LAW_NAV = 'buttons and keys move the board the same way in every state';
+const LAW_NAV = 'the board buttons follow the main line and the keys follow the branch';
 const LAW_KEEP = 'a study lives until it is reset';
 
 const compare =
@@ -476,7 +488,9 @@ const checkKeep = compare(LAW_KEEP, (v) => ({
 
 const STATES = [
   'branch-stepped',
+  'branch-left-by-button',
   'nominal-branch-cleared',
+  'nominal-branch-key',
   'replay-blocked',
   'choice-cancelled-by-nav',
   'kept-across-update',
@@ -521,6 +535,14 @@ const constructed: Array<{ name: string; enters: string[]; build: (h: History) =
     }),
   },
   {
+    name: 'the key steps past the end of the line, then the line grows',
+    enters: ['branch-end-then-longer'],
+    build: () => ({
+      pv: [2, 0, 0],
+      ops: [{ k: 'branchForward', rank: 1 }, key('forward'), key('forward'), { k: 'analysis', rank: 1, len: 4 }, key('back')],
+    }),
+  },
+  {
     name: 'the candidate line is stepped back inside',
     enters: ['branch-back-inside'],
     build: () => ({
@@ -529,11 +551,22 @@ const constructed: Array<{ name: string; enters: string[]; build: (h: History) =
     }),
   },
   {
-    name: 'a branch is stepped through with the buttons',
-    enters: ['branch-stepped'],
+    name: 'a branch is stepped through with the keys, then left by the button',
+    enters: ['branch-stepped', 'branch-left-by-button'],
     build: () => ({
       pv: [3, 2, 0],
-      ops: [button('forward'), { k: 'branchForward', rank: 1 }, { k: 'branchForward', rank: 1 }, button('back'), button('forward'), button('back'), button('back')],
+      ops: [
+        button('forward'),
+        { k: 'branchForward', rank: 1 },
+        { k: 'branchForward', rank: 1 },
+        key('back'),
+        key('forward'),
+        key('back'),
+        key('back'),
+        { k: 'branchForward', rank: 2 },
+        { k: 'branchForward', rank: 2 },
+        button('back'),
+      ],
     }),
   },
   {
@@ -542,6 +575,14 @@ const constructed: Array<{ name: string; enters: string[]; build: (h: History) =
     build: () => ({
       pv: [2, 0, 0],
       ops: [{ k: 'branchForward', rank: 1 }, { k: 'analysis', rank: 1, len: 0 }, key('back')],
+    }),
+  },
+  {
+    name: 'the branch candidate disappears away from the start, then the key goes back a move',
+    enters: ['nominal-branch-key'],
+    build: () => ({
+      pv: [2, 0, 0],
+      ops: [button('forward'), { k: 'branchForward', rank: 1 }, { k: 'analysis', rank: 1, len: 0 }, key('back')],
     }),
   },
   {
@@ -585,19 +626,20 @@ const corruptOp =
     trace.map((o) => (o.checkpoint === `op ${i}` ? { ...o, value: change(o.value as View) } : o));
 
 oracleProperty({
-  id: 'board-nav-same-for-buttons-and-keys',
+  id: 'board-nav-buttons-and-keys',
   owns: [
     'src/lib/boardNav.ts#routeNav',
     'src/lib/boardNav.ts#kifuNavMove',
+    'src/lib/boardNav.ts#kifuMainMove',
     'src/lib/boardNav.ts#kifuBranchForward',
     'src/lib/boardNav.ts#kifuBranchBack',
     'src/lib/boardNav.ts#shouldRecreateStudy',
   ],
   law: {
     statement:
-      'どの操作列の後でも、◀ ▶ ≪ ≫ と ← → Home End は同じ意味を持つ。選択待ちならどれも（Escape も）取り消し、読み筋の再生中は何も起きず、検討中は undo / redo、それ以外は棋譜の手送りで、分岐中の ◀ ▶ は分岐の中を 1 手ずつ動いて先頭で本筋へ戻り、≪ ≫ は本筋の端へ。ボタンは押して何かが起きるときだけ押せる。',
+      'どの操作列の後でも、盤の ◀ ▶ ≪ ≫ と ← → Home End は、選択待ちならどれも（Escape も）取り消し、読み筋の再生中は何も起きず、検討中は undo / redo。それ以外は棋譜の手送りで、盤のボタンは分岐中でも本筋を送り（1 回で分岐を抜ける）、← → は分岐の中を 1 手ずつ動いて先頭で本筋へ戻り、Home End は本筋の端へ。ボタンは押して何かが起きるときだけ押せる。',
     authority:
-      'prd/12 §3.1（検討中のコントローラー行）・§3.2（選択待ちの振り替え・再生中の手送り）、prd/05 §2.1（キーボード操作）。Decision by Daiius (GitHub Daiius), 2026-12-10: 分岐中の ◀ ▶ はキーと揃える・検討前の読み筋の再生中も手送りを無効にする・出題の選択待ちも同じ振り替え',
+      'prd/12 §3.1（検討中のコントローラー行）・§3.2（選択待ちの振り替え・再生中の手送り）、prd/05 §2.1（キーボード操作）。Decision by Daiius (GitHub Daiius), 2026-12-10: 検討前の読み筋の再生中も手送りを無効にする・出題の選択待ちも同じ振り替え。Decision by Daiius (GitHub Daiius), 2026-12-11: 盤の ◀ ▶ は本筋、読み筋の ◀ ▶ と ← → は分岐の中（他の将棋アプリと同じ感覚）',
     limits: '検討の手順の中身・評価の要求・スライダー・グラフのクリックは見ない。出題の画面の組み立ては見ない。',
   },
   histories,
@@ -608,10 +650,10 @@ oracleProperty({
   check: checkNav,
   calibrations: [
     {
-      name: 'the back button leaves the branch for the main line',
+      name: 'the back button steps inside the branch instead of leaving it',
       law: LAW_NAV,
-      history: { constructed: 'a branch is stepped through with the buttons' },
-      corrupt: corruptOp(3, (v) => ({ ...v, mi: 0, rank: null, depth: 0 })),
+      history: { constructed: 'a branch is stepped through with the keys, then left by the button' },
+      corrupt: corruptOp(9, (v) => ({ ...v, mi: 1, rank: 2, depth: 1 })),
     },
   ],
 });
@@ -621,6 +663,7 @@ oracleProperty({
   owns: [
     'src/lib/boardNav.ts#routeNav',
     'src/lib/boardNav.ts#kifuNavMove',
+    'src/lib/boardNav.ts#kifuMainMove',
     'src/lib/boardNav.ts#kifuBranchForward',
     'src/lib/boardNav.ts#kifuBranchBack',
     'src/lib/boardNav.ts#shouldRecreateStudy',

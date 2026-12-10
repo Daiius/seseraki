@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import type { NavAction } from '../lib/keyboardNav';
-import { routeNav, shouldRecreateStudy, type NavInput, type StudyOp } from '../lib/boardNav';
+import { routeNav, shouldRecreateStudy, type NavInput, type NavVia, type StudyOp } from '../lib/boardNav';
 import { useNavKeys } from '../lib/useNavKeys';
 import {
   DEFAULT_THRESHOLDS,
@@ -61,10 +61,10 @@ export interface StudyControls {
   /** 「評価する」の読み筋を再生中か（スライダーも止める） */
   replaying: boolean;
   /**
-   * 手送りの入力（◀ ▶ ≪ ≫ と ← → Home End・Escape）。**ボタンとキーで同じ**（`lib/boardNav.ts` の `routeNav`。
-   * 決定・2026-12-10）: 選択待ちなら取り消し、再生中は何もしない、検討中は undo / redo、それ以外は盤の持ち主の手送り
+   * 盤のボタン（◀ ▶ ≪ ≫）の手送り。キーと同じ振り分け（`lib/boardNav.ts` の `routeNav`）: 選択待ちなら取り消し、
+   * 再生中は何もしない、検討中は undo / redo、それ以外は盤の持ち主の手送り（棋譜詳細は本筋。決定・2026-12-11）
    */
-  nav: (input: NavInput) => void;
+  nav: (action: NavAction) => void;
   /** そのボタンを押して何かが起きるか（押せないボタンは disabled） */
   canNav: (action: NavAction) => boolean;
   /**
@@ -97,9 +97,9 @@ export interface StudyControls {
  * ボタンとキーのどちらからも、`StudyBoard` が `routeNav` を通してここへ流す
  */
 export interface BaseNav {
-  /** その手送りで何かが動くか */
-  can: (action: NavAction) => boolean;
-  go: (action: NavAction) => void;
+  /** その手送りで何かが動くか。`via` は盤のボタンかキーか（棋譜詳細は分岐中だけ意味が違う。`lib/boardNav.ts`） */
+  can: (action: NavAction, via: NavVia) => boolean;
+  go: (action: NavAction, via: NavVia) => void;
 }
 
 export interface StudyBoardProps {
@@ -381,10 +381,10 @@ export function StudyBoard({
    */
   const navStudy = { studying, replaying, choosing, canUndo: canUndo(session), canRedo: canRedo(session) };
   const studyOps: Record<StudyOp, (s: StudySession) => StudySession> = { undo, redo, undoAll, redoAll };
-  /** 手送りの入力の行き先（ボタンとキーで同じ。`routeNav`） */
-  const routeOf = (input: NavInput) => routeNav(navStudy, input, (a) => baseNav?.can(a) ?? false);
-  const nav = (input: NavInput) => {
-    const route = routeOf(input);
+  /** 手送りの入力の行き先（ボタンとキーで同じ振り分け。持ち主の手送りだけ `via` で分かれる。`routeNav`） */
+  const routeOf = (input: NavInput, via: NavVia) => routeNav(navStudy, input, (a) => baseNav?.can(a, via) ?? false);
+  const nav = (input: NavInput, via: NavVia) => {
+    const route = routeOf(input, via);
     if (route === null) return;
     switch (route.kind) {
       case 'cancelChoice':
@@ -392,15 +392,15 @@ export function StudyBoard({
       case 'study':
         return edit(studyOps[route.op](session));
       case 'base':
-        return baseNav?.go(route.action);
+        return baseNav?.go(route.action, via);
     }
   };
 
   const controls: StudyControls = {
     studying,
     replaying,
-    nav,
-    canNav: (action) => routeOf(action) !== null,
+    nav: (action) => nav(action, 'button'),
+    canNav: (action) => routeOf(action, 'button') !== null,
     choosing,
     cancelChoice,
     // 🔒 **`run()` の中身には触らない**（レビュー指摘 `OCL-AED22F46` / `OCL-BE4CEA52` /
@@ -424,8 +424,8 @@ export function StudyBoard({
    * 手送りのキーをそのまま流すと、仮に置いた手の上で undo / redo が走る。
    */
   useNavKeys(true, (input) => {
-    const handled = routeOf(input) !== null;
-    nav(input);
+    const handled = routeOf(input, 'key') !== null;
+    nav(input, 'key');
     return handled;
   });
 

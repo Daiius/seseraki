@@ -1,13 +1,12 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import type { NavAction } from '../lib/keyboardNav';
-import { routeNav, shouldRecreateStudy, type NavInput, type NavVia, type StudyOp } from '../lib/boardNav';
+import type { NavVia } from '../lib/boardNav';
 import { useNavKeys } from '../lib/useNavKeys';
 import {
   DEFAULT_THRESHOLDS,
   type BoardState,
   type HandPieceKind,
   type Side,
-  type SquareRef,
   type Thresholds,
 } from 'shared';
 import { BoardWithHands, pickerOf } from './BoardGrid';
@@ -15,33 +14,27 @@ import { EvalResultView, type Replay } from './StudyEvalResult';
 import { StudyPanel } from './StudyPanel';
 import { moveDestination } from '../lib/usi';
 import {
-  canPutSelectionOnHand,
   canTogglePromotion,
-  cancelPromotion,
-  choosePromotion,
-  clearSelection,
-  commitReplay,
   createStudySession,
   currentState,
-  canRedo,
-  canUndo,
   isChoosingPromotion,
   isLastMovePromoted,
-  isStudying,
   lastMove,
   lastMoveGradeTarget,
-  redo,
-  redoAll,
-  resetStudy,
-  resolvePromotion,
-  tapHand,
-  tapSquare,
-  togglePromotion,
-  toggleTurn,
-  undo,
-  undoAll,
   type StudySession,
 } from '../lib/study';
+import {
+  createShell,
+  shellAfterBase,
+  shellCanNav,
+  shellStudying,
+  shellTrayShown,
+  shownOf,
+  stepShell,
+  STUDY_POLICY,
+  type ShellContext,
+  type ShellEvent,
+} from '../lib/boardShell';
 import type { EvalState } from '../lib/positionEval';
 import { useStudyEval } from '../lib/useStudyEval';
 
@@ -224,237 +217,108 @@ export function StudyBoard({
   resetLabel,
   boardLayout = { className: 'flex flex-col gap-1 max-w-fit mx-auto md:mx-0', boardClassName: 'w-fit no-tap-select' },
 }: StudyBoardProps) {
-  const [session, setSession] = useState<StudySession>(
-    () => initialSession ?? createStudySession(baseState),
-  );
-  const [replay, setReplay] = useState<Replay | null>(null);
-  const [seen, setSeen] = useState({ baseKey, discardKey });
+  const keys = { baseKey, discardKey };
+  const [shell, setShell] = useState(() => createShell(initialSession ?? createStudySession(baseState), keys));
   /** 評価の要求と結果（走っている要求の番人も持つ。`lib/useStudyEval.ts`） */
   const studyEval = useStudyEval(initialEval);
   const { evalState } = studyEval;
 
-  // 🔴 **起点が変わったら検討を捨てる**（= 手送りされた。prd/12 §3.1）。
-  // 確認ダイアログは出さない（連打を妨げないため・検討は元々保存しない）。
-  // レンダー中に捨てるのは「props が変わったら state を作り直す」定石で、
-  // effect でやると **1 フレームだけ古い検討局面が見える**ため。
-  //
-  // 🔴 **検討中は、起点の変化では捨てない**（決定・2026-12-10。`lib/boardNav.ts` の `shouldRecreateStudy`）。検討中は
-  // 手送りできないので、起点が変わるのは解析の更新（読み筋が短くなる・候補が消える）だけ。検討を抜けるのは「棋譜に戻る」
-  // だけで（prd/12 §3.1）、戻った後にこの比較がもう一度効いて、その時の局面で作り直す
-  if (shouldRecreateStudy(seen, { baseKey, discardKey }, isStudying(session))) {
-    setSeen({ baseKey, discardKey });
-    setSession(createStudySession(baseState));
-    setReplay(null);
-    // 🔴 **走っている要求もこの場で捨てる**（`reset` の中。effect の後片付けに任せると、
-    //    「破棄した後・effect が走る前」に応答が届いた場合に、捨てたはずの評価が
-    //    新しい起点の画面へ出てしまう。レビュー指摘 `OCL-AED22F46` と同じ穴）
+  // 🔴 **起点が変わったら検討を捨てる**（= 手送りされた。prd/12 §3.1）。確認ダイアログは出さない（連打を妨げないため・
+  // 検討は元々保存しない）。レンダー中に捨てるのは「props が変わったら state を作り直す」定石で、effect でやると
+  // **1 フレームだけ古い検討局面が見える**ため。🔴 検討中は起点の変化では捨てない（`shellAfterBase`。決定・2026-12-10）。
+  // 🔴 **走っている要求もこの場で捨てる**（effect の後片付けに任せると、捨てた後・effect の前に届いた応答が新しい起点の
+  // 画面へ出る。レビュー指摘 `OCL-AED22F46` と同じ穴）
+  const rebuilt = shellAfterBase(shell, keys, STUDY_POLICY, () => createStudySession(baseState));
+  if (rebuilt !== null) {
+    setShell(rebuilt);
     studyEval.reset();
   }
 
-  const studying = isStudying(session);
-
+  const { session, replay } = shell;
   const replayPv =
     replay !== null && evalState.kind === 'done'
       ? evalState.candidates[replay.candidate]?.pv ?? []
       : [];
-  /**
-   * 🔴 **咎め筋（PV）の再生は「確定前のプレビュー」**（prd/12 §3.2・決定 2026-09-01）。
-   * 再生位置までの読み筋を手順へ積んだ**派生セッション**を作り、**盤・直前手の強調・
-   * 手番の記号・成 / 不成の可否・評価の送り先を、すべてここから読む**。
-   *
-   * 🔒 **こうすると「確定」という特別な処理がどこにも要らない**——再生中に盤を触ったら
-   * `shown` に操作を適用して `setSession` するだけで、そこまでの読み筋が手順に積まれる。
-   * 表示と確定が同じ関数（`commitReplay`）を通るので、**見ていた局面と確定する局面が
-   * ずれようがない。**
-   *
-   * ⚠ `replay` が非 null の間は `evalState.kind === 'done'` かつ
-   * `evalState.base === currentState(session)`（局面が変われば `edit` が再生を解除して
-   * `stale` にする）。PV の基点は現在の検討局面そのもの。
-   */
-  const shown = replay !== null ? commitReplay(session, replayPv, replay.depth) : session;
+  const ctx: ShellContext = { replayPv, baseCan: (action, via) => baseNav?.can(action, via) ?? false };
+  /** 盤に出すセッション（読み筋の再生中は確定前の見せ方。`shownOf`） */
+  const shown = shownOf(shell, ctx);
+  const studying = shellStudying(shell, STUDY_POLICY);
+  const replaying = replay !== null;
+  const choosing = isChoosingPromotion(session);
   /** 盤に出す局面（＝再生中はプレビュー、そうでなければ現在の検討局面） */
   const state = currentState(shown);
   const displayLastMoveTo =
-    studying || replay !== null
+    studying || replaying
       ? moveDestination(lastMove(shown) ?? '')
       : baseLastMoveTo;
-
   const gradeTarget = lastMoveGradeTarget(shown);
   const selection = shown.selection;
 
   /**
-   * 「評価する」（prd/12 §3.2）。要求そのもの（主の局面評価と 1 手前の採点）は `lib/useStudyEval.ts` の `run`。
+   * 検討盤を進める**唯一の口**（盤・駒台・成 / 不成・手送り・棋譜に戻る・手番・成りの切り替え・再生・評価）。
+   * 状態遷移は `lib/boardShell.ts` の `stepShell`。ここは依頼（持ち主の手送り・評価の取り消し・評価）を実行するだけ。
+   * 🔒 **`run()` の中身には触らない**（レビュー指摘 `OCL-AED22F46` / `OCL-BE4CEA52` / `OCL-17AFF653` の集積地。
+   * 決定・2026-09-01。`lib/useStudyEval.ts`）。変えるのは「呼べる場所」だけ
    */
-  const evaluate = () => {
-    // 🔴 **再生中に押したら、そこまでの読み筋を確定してから評価する**
-    //    （prd/12 §3.2・決定 2026-09-01）。押せば評価結果が入れ替わり、**再生していた
-    //    候補手そのものが画面から消える**ので、確定しないと盤だけが「もうどこにも根拠の
-    //    無い局面」を指したまま新しい評価が出る。⚠ `setSession` は非同期なので、
-    //    以降は render 内で作った `shown` をそのまま使う（state の反映は待たない）
-    // 🔒 **解除も同時に**——検証で弾かれて早期 return する経路があるので、確定だけして
-    //    再生が残ると「読み筋を再生中」のバッジだけが居座る
-    if (replay !== null) {
-      setSession(shown);
-      setReplay(null);
-    }
-    void studyEval.run(shown);
-  };
-
-  /**
-   * 検討セッションを進める**唯一の口**（盤のタップ・undo・棋譜に戻る・手番トグル・
-   * 成/不成・持ち駒/駒箱の出し入れは、すべてここを通る）。
-   *
-   * ⚠ **渡すのは `shown`（＝再生中なら確定済みの派生セッション）に操作を適用した結果**。
-   * 再生中に触れば、そこまでの読み筋が手順に積まれた状態で編集が乗る（prd/12 §3.2）。
-   *
-   * 🔴 **何も起きなかったら確定もしない**（`next === shown`）。選択していない状態で
-   * 空きマスを叩いた等の no-op で読み筋が確定してしまうと、**触っただけで手順が伸びる**。
-   *
-   * 🔒 **局面が変わったら、走っている評価要求も捨てる。** 表示を idle に戻すだけでは、
-   * 後から届いた旧局面の結果が今の盤の評価として出てしまう（レビュー指摘 `OCL-AED22F46`）。
-   * ⚠ 選択が変わっただけ（`steps` が同じ）なら局面は動いていないので、要求は捨てない。
-   */
-  const edit = (next: StudySession) => {
-    if (next === shown) return;
-    setSession(next);
-    // 🔴 **確定したらプレビューは役目を終える。** 局面が変わったかに関わらず解除する
-    //    （再生中の「駒を選んだだけ」でも確定は起きている）
-    setReplay(null);
-    // ⚠ **局面が変わったか**で見る。undo / redo は `steps` を作り直さず `cursor` だけ
-    //    動かすので、配列の同一性で見ると評価結果が古い局面のまま残る。
-    // ⚠ 比べる相手は `shown` ではなく **`session`**——出ている評価結果は
-    //    `currentState(session)` に対するもの（`evalState.base`）なので、確定して
-    //    局面が動いた時点で `stale` にしなければならない
-    if (currentState(next) !== currentState(session)) {
-      // 走っている要求を捨て、出ている結果は `stale` にする（`useStudyEval` の `positionChanged`）
-      studyEval.positionChanged();
+  const dispatch = (ev: ShellEvent) => {
+    const step = stepShell(shell, ev, ctx, STUDY_POLICY);
+    if (step.state !== shell) setShell(step.state);
+    for (const effect of step.effects) {
+      switch (effect.k) {
+        case 'base':
+          baseNav?.go(effect.action, effect.via);
+          break;
+        case 'positionChanged':
+          studyEval.positionChanged();
+          break;
+        case 'evaluate':
+          void studyEval.run(effect.session);
+          break;
+        case 'submit':
+          // 検討盤は判定に送らない（`STUDY_POLICY`）
+          break;
+      }
     }
   };
-
-  /**
-   * 🔴 **咎め筋（PV）の再生中も盤は触れる**（prd/12 §3.2・決定 2026-09-01）。触ったら
-   * そこまでの読み筋が手順に確定し（`shown`）、その上に編集が乗る。
-   * ⚠ **確定の合図は「バッジが『検討中』へ戻り、盤はその場に留まる」**——駒を選んだ
-   * 1 段目で確定するので、**盤が動く前に確定したことが見える**。
-   */
-  const replaying = replay !== null;
-
-  /**
-   * 咎め筋の再生位置を動かす口（候補手の中の ◀ ▶ / 「再生をやめる」/ 畳んだとき）。
-   * ⚠ **再生を始めたら選択を落とす**——選択は検討局面の座標を指しているので、
-   * プレビュー局面をそのまま出すと**別の駒の上にハイライトが残る**（prd/12 §3.2）。
-   */
-  const changeReplay = (next: Replay | null) => {
-    if (next !== null) setSession(clearSelection(session));
-    setReplay(next);
-  };
-
-  /**
-   * 成 / 不成の選択待ち（prd/12 §3.2・2026-10-30。出題と同じ口: `lib/study.ts` の `resolvePromotion`）。
-   * 任意成りの手を指したら盤の上で選ばせる。成らなければいけない手は聞かずに成り、打つ手は聞かない。
-   *
-   * 🔒 **選択待ちの間は、ほかの操作を「その手の取り消し」に振り替える**（`guard`）——盤の選択肢の外・駒台・
-   * 操作パネル・コントローラー行・キーボードのどれも、操作そのものは行わずに指す前へ戻すだけ。
-   * 選択待ちのセッションへ別の操作を重ねると、不成の形で仮に置いた手が手順に残る。
-   * ⚠ 「棋譜に戻る」だけは振り替えない（検討ごと捨てるので、仮の手も一緒に消える）。
-   * ⚠ 仮に指した時点で局面は変わる（`edit`）ので、出ていた評価は `stale` になる。取り消しても戻らない
-   */
-  const choosing = isChoosingPromotion(session);
-  const cancelChoice = () => edit(cancelPromotion(session));
-  const guard = (action: () => void) => () => (choosing ? cancelChoice() : action());
-
-  const onSquareClick = (square: SquareRef) => {
-    if (choosing) return cancelChoice();
-    edit(resolvePromotion(shown, tapSquare(shown, square)));
-  };
-
-  /**
-   * コントローラー行（◀ ▶ ≪ ≫）へ渡す検討の操作（prd/12 §3.1・決定 2026-08-28）。
-   *
-   * 🔴 **咎め筋の再生中は無効のまま**（確定の引き金にしない。prd/12 §3.2・決定 2026-09-01）。
-   * 検討を始める前の再生（「評価する」だけ押した）でも同じく無効（決定・2026-12-10。棋譜を送ると再生ごと消えていた）。
-   * これらは編集ではなく**手順のカーソル移動**なので、引き金にすると ◀ は
-   * 「N 手確定してから 1 手戻す」になる——**画面は 1 手戻っただけに見えるのに、手順は
-   * N-1 手伸びる**。確定は「盤がその場に留まったまま自分のものになる」ことが見えて成立する
-   * ので、**位置を動かす操作を引き金にしてはいけない**。⚠ 再生の ◀ ▶（候補手の中）と
-   * 隣り合うため、両方が同時に効くと**並んだ矢印が別々の履歴を動かす**ことにもなる。
-   */
-  const navStudy = { studying, replaying, choosing, canUndo: canUndo(session), canRedo: canRedo(session) };
-  const studyOps: Record<StudyOp, (s: StudySession) => StudySession> = { undo, redo, undoAll, redoAll };
-  /** 手送りの入力の行き先（ボタンとキーで同じ振り分け。持ち主の手送りだけ `via` で分かれる。`routeNav`） */
-  const routeOf = (input: NavInput, via: NavVia) => routeNav(navStudy, input, (a) => baseNav?.can(a, via) ?? false);
-  const nav = (input: NavInput, via: NavVia) => {
-    const route = routeOf(input, via);
-    if (route === null) return;
-    switch (route.kind) {
-      case 'cancelChoice':
-        return cancelChoice();
-      case 'study':
-        return edit(studyOps[route.op](session));
-      case 'base':
-        return baseNav?.go(route.action, via);
-    }
-  };
+  const cancelChoice = () => dispatch({ k: 'cancelChoice' });
 
   const controls: StudyControls = {
     studying,
     replaying,
-    nav: (action) => nav(action, 'button'),
-    canNav: (action) => routeOf(action, 'button') !== null,
+    nav: (action) => dispatch({ k: 'nav', input: action, via: 'button' }),
+    canNav: (action) => shellCanNav(shell, STUDY_POLICY, ctx, action),
     choosing,
     cancelChoice,
-    // 🔒 **`run()` の中身には触らない**（レビュー指摘 `OCL-AED22F46` / `OCL-BE4CEA52` /
-    //    `OCL-17AFF653` の集積地。決定・2026-09-01。`lib/useStudyEval.ts`）。変えるのは「呼べる場所」だけ
-    evaluate: guard(evaluate),
+    evaluate: () => dispatch({ k: 'evaluate' }),
     evaluating: evalState.kind === 'loading',
     grading: gradeTarget !== null,
   };
 
   /**
    * キーボード操作（prd/05 §2.1 / prd/12 §3.1）。🔒 **window のリスナはここ 1 本に集める。**
-   * 2 つに割ると、検討中にどちらが先に走るかで挙動が決まってしまう。
-   *
-   * - 検討中: `←` `→` が undo / redo、`Home` `End` が検討の起点 / 最後へ
-   *   （コントローラー行の ◀ ▶ ≪ ≫ と同じ割り当て）
-   * - それ以外: 盤の持ち主の手送りへ流す（分岐内の移動も `baseNav` が持つ）
-   * 振り分けはボタンと同じ `nav`（`routeNav`）を通る。
-   *
-   * ⚠ 入力欄（スライダー・メモ等）にフォーカスがある間と修飾キー併用時はブラウザ既定に譲る。
-   * 🔒 **成 / 不成の選択待ちの間は `Escape` と手送りのキーで、その手を取り消す**（ボタンと同じ振り替え）。
-   * 手送りのキーをそのまま流すと、仮に置いた手の上で undo / redo が走る。
+   * 2 つに割ると、検討中にどちらが先に走るかで挙動が決まってしまう。振り分けはボタンと同じ（`routeNav`）で、
+   * 棋譜の分岐中だけキーは分岐の中を動く（`via: 'key'`。決定・2026-12-11）
    */
   useNavKeys(true, (input) => {
-    const handled = routeOf(input, 'key') !== null;
-    nav(input, 'key');
-    return handled;
+    const step = stepShell(shell, { k: 'nav', input, via: 'key' }, ctx, STUDY_POLICY);
+    dispatch({ k: 'nav', input, via: 'key' });
+    return step.state !== shell || step.effects.length > 0;
   });
 
   /**
-   * 持ち駒を叩く口（prd/12 §3.2）。**盤上の駒と同じ 2 段選択**に揃える——
-   * 持ち駒を選んでから盤のマスを叩けば打てる（`tapSquare` が `dropFromHand` を通す）。
-   * 先手・後手どちらの持ち駒からも打てる（フル編集）が、**手番側の駒を打ったときだけ
-   * 手番が進む**（盤上の駒を動かしたときと同じ規則。`study.ts` の `advanceTurn`）。
-   *
+   * 持ち駒を叩く口（prd/12 §3.2）。**盤上の駒と同じ 2 段選択**——持ち駒を選んでから盤のマスを叩けば打てる。
+   * 先手・後手どちらの持ち駒からも打てる（フル編集）が、**手番側の駒を打ったときだけ手番が進む**（`study.ts` の `advanceTurn`）。
    * ⚠ 再生中も渡す（触れば確定する）。盤のマスと同じ扱い。
    */
-  const handClick = (side: Side) => (kind: HandPieceKind) =>
-    choosing ? cancelChoice() : edit(tapHand(shown, side, kind));
+  const handClick = (side: Side) => (kind: HandPieceKind) => dispatch({ k: 'hand', side, kind });
 
   /**
-   * 駒台の受け皿（「+」ボタン）。**盤の駒を選んでいる間だけ**渡す（prd/12 §3.2）。
-   * 渡さなければボタン自体が描かれないので、見えることと押せることが 1 つの条件で決まる。
-   *
-   * 🔴 **これが駒箱の代わり。** 駒箱は「盤にも持ち駒にもない駒」の置き場だが、実際には
-   * 盤から抜いた駒の**退避先でしかない**。駒台がその役を兼ねれば UI に出す理由が無くなる
-   * ——駒の総数は元から変えられないので、失われる機能もない。
-   * 先手・後手どちらの駒台にも置ける（相手の持ち駒にできる。フル編集）。
-   *
-   * 🔴 **玉を選んでいるときは出さない**（`canPutSelectionOnHand`）。玉は持ち駒に
-   * できず、駒箱を廃止した今は**盤へ戻す手段が undo しか無い**（レビュー指摘
-   * `OCL-3528F9AD`）。見えることと押せることは今までどおりこの 1 本で決まる。
+   * 駒台の受け皿（「+」ボタン）。**盤の駒を選んでいる間だけ**渡す（prd/12 §3.2）。渡さなければボタン自体が描かれないので、
+   * 見えることと押せることが 1 つの条件で決まる。🔴 これが駒箱の代わり（盤から抜いた駒の退避先）。
+   * 🔴 **玉を選んでいるときは出さない**（`canPutSelectionOnHand`。レビュー指摘 `OCL-3528F9AD`）
    */
   const trayClick = (side: Side) =>
-    canPutSelectionOnHand(shown) ? () => edit(tapHand(shown, side)) : undefined;
+    shellTrayShown(shell, ctx) ? () => dispatch({ k: 'tray', side }) : undefined;
 
   /*
     盤 + 情報行 / コントローラー行（`children`）+ 操作パネル。**この 3 つで 1 グループ**で、
@@ -471,8 +335,8 @@ export function StudyBoard({
         lastMoveTo={displayLastMoveTo}
         names={{ sente, gote }}
         selection={selection}
-        onSquareClick={onSquareClick}
-        promotionChoice={pickerOf(session, (promote) => edit(choosePromotion(session, promote)), cancelChoice)}
+        onSquareClick={(square) => dispatch({ k: 'square', square })}
+        promotionChoice={pickerOf(session, (promote) => dispatch({ k: 'choose', promote }), cancelChoice)}
         onHandPieceClick={handClick}
         onTrayClick={trayClick}
       />
@@ -489,10 +353,10 @@ export function StudyBoard({
           sideToMove={state.sideToMove}
           canTogglePromotion={canTogglePromotion(shown)}
           lastMovePromoted={isLastMovePromoted(shown)}
-          onReset={() => edit(resetStudy(session))}
+          onReset={() => dispatch({ k: 'reset' })}
           resetLabel={resetLabel}
-          onToggleTurn={guard(() => edit(toggleTurn(shown)))}
-          onTogglePromotion={guard(() => edit(togglePromotion(shown)))}
+          onToggleTurn={() => dispatch({ k: 'toggleTurn' })}
+          onTogglePromotion={() => dispatch({ k: 'togglePromotion' })}
         />
       )}
     </>
@@ -523,7 +387,7 @@ export function StudyBoard({
           <EvalResultView
             evalState={evalState}
             replay={replay}
-            onReplay={changeReplay}
+            onReplay={(next) => dispatch({ k: 'replay', replay: next })}
             thresholds={thresholds}
           />
         </div>

@@ -5,21 +5,13 @@ import { client } from '../lib/honoClient';
 import { callApi } from '../lib/callApi';
 import { BoardWithHands, handSidesOf, pickerOf } from './BoardGrid';
 import {
-  applyStudyMoves,
   currentState,
   isChoosingPromotion,
-  lastMove,
   selectionDestinations,
-  type StudySession,
 } from '../lib/study';
 import { useDrillScoring } from '../lib/drillScoring';
 import { BrowserAnalysisNotice, DrillEngineConsent } from './BrowserAnalysis';
-import {
-  lineAfterUndoTurn,
-  missText,
-  retriesAfterEngineReady,
-  type MissReason,
-} from '../lib/drillAnswer';
+import { lineAfterUndoTurn, missText } from '../lib/drillAnswer';
 import {
   refParam,
   requestAnswer,
@@ -28,7 +20,7 @@ import {
   type Reveal,
   type SolveData,
 } from '../lib/drillApi';
-import { useBrowserAnalysisState, type BrowserAnalysisPhase } from '../lib/browserAnalysis/store';
+import { useBrowserAnalysisState } from '../lib/browserAnalysis/store';
 import { requestDrillEngine } from '../lib/browserAnalysis/drillEngine';
 import { useAnalysisAssignee } from '../lib/useMe';
 import { entrySearch, listSearch, type DrillsSearch } from '../lib/drillSearch';
@@ -37,12 +29,28 @@ import { RoundBar } from './DrillRoundBar';
 import { refreshDaily } from '../lib/drillDaily';
 import { Result, type Shown } from './DrillResult';
 import { ReplayControls, ReplayLines, type ReplayNav } from './DrillReplay';
-import { createShell, NO_KEYS, shellCanNav, SOLVE_POLICY, stepShell, type ShellContext, type ShellEvent } from '../lib/boardShell';
+import {
+  createFlow,
+  pendingMove,
+  stepFlow,
+  type DrillFlow,
+  type FlowEffect,
+  type FlowEvent,
+  type FlowSetup,
+} from '../lib/drillFlow';
+import {
+  createShell,
+  NO_KEYS,
+  shellCanNav,
+  SOLVE_POLICY,
+  stepShell,
+  type ShellContext,
+  type ShellEvent,
+} from '../lib/boardShell';
 import { useNavKeys } from '../lib/useNavKeys';
 import {
   cursorState,
   initialCursor,
-  missLine,
   revealLines,
   selectLine,
   canStep,
@@ -61,15 +69,13 @@ import { useThresholds } from '../lib/thresholds';
   解答の通信は `lib/drillApi.ts`、解答後の表示は `DrillResult.tsx`。
 */
 
-
-/** 詰将棋で間違えた手の案内（その手は盤から取り消してある） */
-interface Miss {
-  reason: MissReason;
-  /** 咎め筋（解いている局面から、間違えた手と受けの手。prd/13 §7.9）。無ければ null */
-  line: ReplayLine | null;
-}
-
-export function DrillRunner({ initial, search }: { initial: SolveData; search: DrillsSearch }) {
+export function DrillRunner({
+  initial,
+  search,
+}: {
+  initial: SolveData;
+  search: DrillsSearch;
+}) {
   const { scoring } = useDrillScoring();
   /**
    * 悪手判定の閾値（設定ページ。prd/05 §2.5）。解答後の検討盤の直前の手の採点に使う——棋譜詳細の検討盤と同じ基準にする（prd/13 §7.12）。
@@ -85,26 +91,25 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
 
   // 読み込むたびに `key` で作り直す（呼び出し側）ので、ここで差し替えることはない（state に持たない）
   const drill: Drill | null = initial.drill;
-  const [error, setError] = useState<string | null>(initial.error);
-  /** 出題局面からの確定した手順（受方の応手を含む。prd/13 §5.3） */
-  const [line, setLine] = useState<string[]>([]);
-  const [session, setSession] = useState<StudySession | null>(() => sessionOf(initial.drill, []));
-  const [reveal, setReveal] = useState<Shown | null>(null);
-  const [judging, setJudging] = useState(false);
-  /** 詰将棋で間違えた手の案内（次の操作で消える） */
-  const [miss, setMiss] = useState<Miss | null>(null);
+  /** 出題ごとに変わらないもの（出題局面・種類） */
+  const setup: FlowSetup | null = setupOf(drill);
   /**
-   * この問題で記録した判定（prd/13 §6.2）。🔒 **記録は 1 問 1 回**——最初に間違えた・答えを見た・解き終えた時点で
-   * 決まり、以後の操作（続けて詰ませる・1 手戻す・最初から・解答後のやり直し）は練習（`practice`）で送る
+   * 解く画面の流れ（`lib/drillFlow.ts`）: 確定した手順・盤・判定中・不正解の案内・記録・答えを見る・エンジン待ち。
+   * 🔒 **状態遷移は `stepFlow` だけが決める**。ここは依頼（判定・答えを見る・記録・手順の再生）を実行して結果を戻す。
+   * 判定の結果は非同期に戻るので、最新の流れは ref でも持つ（`dispatch` は ref から進める）
    */
-  const [recorded, setRecorded] = useState<Reveal['verdict'] | null>(null);
-  /** 「答えを見る」の 1 段目を押した（画面内の 2 段の確認。`confirm()` は使わない） */
-  const [confirmGiveUp, setConfirmGiveUp] = useState(false);
-  /**
-   * この端末のエンジンで採点できなかった（同意の前・解析できない環境など）ときの、エンジンの状態。案内（同意のボタンなど）も並べて出す。
-   * 答えた手は盤に残し、エンジンが使えるようになったら同じ手で判定し直す（prd/13 §7.1・2026-10-29）
-   */
-  const [ungradableAt, setUngradableAt] = useState<BrowserAnalysisPhase | null>(null);
+  const [flow, setFlow] = useState<DrillFlow | null>(() =>
+    setup ? createFlow(setup, initial.error) : null,
+  );
+  const flowRef = useRef(flow);
+  const line = flow?.line ?? [];
+  const session = flow?.session ?? null;
+  const reveal = flow?.reveal ?? null;
+  const judging = flow?.judging ?? false;
+  const miss = flow?.miss ?? null;
+  const confirmGiveUp = flow?.confirmGiveUp ?? false;
+  const ungradableAt = flow?.ungradableAt ?? null;
+  const error = flow ? flow.error : initial.error;
 
   /**
    * この画面の通信・判定の取り下げ。🔴 **画面を離れたら（ホーム・戻る・元の対局・次の問題）進行中の判定を打ち切る**——
@@ -136,7 +141,6 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
 
   /** 記録した解答を「この回」に数える（記録は 1 問 1 回。練習は数えない。prd/13 §7.6） */
   function noteRecorded(verdict: Reveal['verdict']) {
-    setRecorded(verdict);
     drillRound.record(verdict);
     // 上部の「今日 N 問正解」を引き直す（prd/13 §7.11。数えるのは server）
     void refreshDaily();
@@ -151,7 +155,7 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
    * 確定前の 1 手（盤で動かしたが、まだ判定が済んでいない手）。判定中・成 / 不成を選んでいる間と、
    * エンジンの準備を待つ間（`ungradableAt`）にだけある
    */
-  const pending = session && session.steps.length > line.length + 1 ? lastMove(session) : null;
+  const pending = flow ? pendingMove(flow) : null;
   /**
    * 任意成りの手を指して、盤の上で成 / 不成を選んでいる（prd/13 §7.1・2026-10-29）。
    * 選択待ちはセッションが持つ（`lib/study.ts` の `resolvePromotion`。検討盤と同じ口）
@@ -176,7 +180,10 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
         : [];
   /** 手順の持ち主（解答後の表示か、間違えた手の案内）。持ち主が替わったら再生の位置は捨てる */
   const replayOwner: object | null = reveal ?? (lines.length > 0 ? miss : null);
-  const [replay, setReplay] = useState<{ of: object; cursor: ReplayCursor } | null>(null);
+  const [replay, setReplay] = useState<{
+    of: object;
+    cursor: ReplayCursor;
+  } | null>(null);
   /** 再生の位置。null は再生に入っていない（盤は解いている局面・答えた局面のまま） */
   const cursor: ReplayCursor | null =
     replayOwner === null
@@ -193,34 +200,58 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
     if (next) moveReplay(next);
   };
   /** 解答後、検討していないときの手送り（手順の再生。ボタンとキーは検討盤（`StudyBoard`）が `routeNav` で振り分ける。prd/13 §7.12） */
-  const replayNav: BaseNav = { can: (action) => canStep(lines, cursor, action), go: (action) => replayGo(action) };
+  const replayNav: BaseNav = {
+    can: (action) => canStep(lines, cursor, action),
+    go: (action) => replayGo(action),
+  };
   /**
-   * 解く前の盤（prd/13 §7.1）。🔒 **盤の殻（`lib/boardShell.ts`）を検討盤と共用する**——違いは方針だけ（`SOLVE_POLICY`:
-   * ルールどおりに指し、指し終えたら判定を頼む。手順は持たず、◀ ▶ は不正解の後の手順の再生）。
-   * 成 / 不成の選択待ちの振り替え（盤・駒台・送りの行・← → Home End・Escape のどれも取り消し）も殻が持つ（決定・2026-12-10）
+   * 解く画面を 1 つ進める。依頼を実行し、何かが起きたかを返す。
+   * 盤は盤の殻（`lib/boardShell.ts` の `SOLVE_POLICY`）を検討盤と共用する——違いは方針だけ（ルールどおりに指し、指し終えたら
+   * 判定を頼む。手順は持たず、◀ ▶ は不正解の後の手順の再生）。成 / 不成の選択待ちの振り替えも殻が持つ（決定・2026-12-10）
    */
-  const solveCtx: ShellContext = { replayPv: [], baseCan: (action) => canStep(lines, cursor, action) };
-  const solveShell = (from: StudySession) => createShell(from, NO_KEYS);
-  /** 殻に 1 つ操作を渡し、結果（盤・判定の依頼・手順の再生）を反映する。何かが起きたかを返す */
-  function solveEvent(from: StudySession, ev: ShellEvent): boolean {
-    const step = stepShell(solveShell(from), ev, solveCtx, SOLVE_POLICY);
-    if (step.state.session !== from) setSession(step.state.session);
-    for (const effect of step.effects) {
-      if (effect.k === 'submit') void answer(effect.move, effect.session);
-      else if (effect.k === 'base') replayGo(effect.action);
-    }
-    return step.state.session !== from || step.effects.length > 0;
+  function dispatch(ev: FlowEvent): boolean {
+    const current = flowRef.current;
+    if (!current || !setup) return false;
+    const step = stepFlow(current, ev, setup, {
+      baseCan: (action) => canStep(lines, cursor, action),
+    });
+    flowRef.current = step.state;
+    if (step.state !== current) setFlow(step.state);
+    for (const effect of step.effects) runEffect(effect);
+    return step.state !== current || step.effects.length > 0;
   }
+  function runEffect(effect: FlowEffect) {
+    switch (effect.k) {
+      case 'answer':
+        void answer(effect);
+        return;
+      case 'giveUp':
+        void giveUp(effect);
+        return;
+      case 'record':
+        noteRecorded(effect.verdict);
+        return;
+      case 'replay':
+        replayGo(effect.action);
+        return;
+    }
+  }
+  const board = (ev: ShellEvent) => dispatch({ k: 'board', ev });
   const drillNav: ReplayNav = {
     studying: false,
-    canNav: (action) => session !== null && shellCanNav(solveShell(session), SOLVE_POLICY, solveCtx, action),
-    nav: (action) => {
-      if (session) solveEvent(session, { k: 'nav', input: action, via: 'button' });
-    },
+    canNav: (action) =>
+      session !== null &&
+      shellCanNav(
+        createShell(session, NO_KEYS),
+        SOLVE_POLICY,
+        { baseCan: (a) => canStep(lines, cursor, a) },
+        action,
+      ),
+    nav: (action) => board({ k: 'nav', input: action, via: 'button' }),
   };
   // 解答後のキーは検討盤（`StudyBoard`）が 1 本で受ける
   useNavKeys(!reveal && (lines.length > 0 || choosing), (input) =>
-    session !== null && solveEvent(session, { k: 'nav', input, via: 'key' }),
+    board({ k: 'nav', input, via: 'key' }),
   );
   /**
    * 解答後に手順を叩いた回数。🔒 **手順を叩いたら検討を捨ててその手順の再生へ戻る**（prd/13 §7.12）——
@@ -236,10 +267,13 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
    * 間違えた手の咎め筋を、解いている局面から離れて再生している。🔒 **盤を叩いたら解いている局面へ戻す**
    * （その叩きでは駒を選ばない。prd/13 §7.9）
    */
-  const replayingAway = !reveal && cursor !== null && cursor.position !== lines[cursor.line]?.start;
-  const replayed = cursor && (reveal || replayingAway) ? cursorState(lines, cursor) : null;
+  const replayingAway =
+    !reveal && cursor !== null && cursor.position !== lines[cursor.line]?.start;
+  const replayed =
+    cursor && (reveal || replayingAway) ? cursorState(lines, cursor) : null;
   function backToSolving() {
-    if (cursor) moveReplay({ line: cursor.line, position: lines[cursor.line].start });
+    if (cursor)
+      moveReplay({ line: cursor.line, position: lines[cursor.line].start });
   }
 
   /**
@@ -253,150 +287,67 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
    * 任意成りだけ盤の上で成 / 不成を選ばせ、成らなければいけない手は黙って成らせる（`resolvePromotion`）。
    */
   function onSquare(square: SquareRef) {
-    if (!session || reveal || judging) return;
-    // 成 / 不成を選んでいる間は殻が取り消しに振り替える（残した手を捨てる前に。選択待ちの手も確定前の手なので）
-    solveEvent(choosing ? session : settledSession(), { k: 'square', square });
+    board({ k: 'square', square });
   }
 
   function onHand(kind: HandPieceKind) {
-    if (!session || reveal || judging) return;
-    const from = choosing ? session : settledSession();
-    solveEvent(from, { k: 'hand', side: currentState(from).sideToMove, kind });
+    if (session)
+      board({ k: 'hand', side: currentState(session).sideToMove, kind });
   }
 
-  /**
-   * 盤を叩く前のセッション。エンジンの準備を待って盤に残っている手は、**盤を叩いたら捨てる**（指し直す。自動の判定し直しも止まる）
-   */
-  function settledSession(): StudySession {
-    if (!pending) return session!;
-    setUngradableAt(null);
-    setError(null);
-    return sessionOf(drill, line)!;
-  }
-
-  /** 盤の上の成 / 不成を選んだ（選び終えたら殻が判定を頼む） */
+  /** 盤の上の成 / 不成を選んだ（選び終えたら判定を頼む） */
   function choose(promote: boolean) {
-    if (session) solveEvent(session, { k: 'choose', promote });
+    board({ k: 'choose', promote });
   }
 
   /** 選択肢の外を叩いた。**その手を取り消す**（指す前の局面へ。選択も解く） */
   function cancelChoice() {
-    if (session) solveEvent(session, { k: 'cancelChoice' });
-  }
-
-  /** 確定した手順まで盤を戻す（間違えた手・確定前の手を捨てる） */
-  function resetTo(next: string[]) {
-    setLine(next);
-    setSession(sessionOf(drill, next));
-    setMiss(null);
-    setError(null);
-    setUngradableAt(null);
-    setConfirmGiveUp(false);
+    board({ k: 'cancelChoice' });
   }
 
   /** 最初から（出題局面へ）。解答後も押せる——以後は練習（記録しない） */
   function restart() {
-    resetTo([]);
-    setReveal(null);
+    dispatch({ k: 'restart' });
   }
 
-  /** 1 手戻す（詰将棋。受方の応手と自分の手の 2 手ぶん） */
-  function undoTurn() {
-    const next = lineAfterUndoTurn(line);
-    if (next) resetTo(next);
-  }
-
-  /** 答えを見る（諦め）。記録は不正解（記録済みなら練習） */
-  async function giveUp() {
+  /** 答えを見る（諦め）の通信。記録は不正解（記録済みなら練習）。確定した手順だけ送る */
+  async function giveUp(effect: Extract<FlowEffect, { k: 'giveUp' }>) {
     if (!drill) return;
-    const practice = recorded !== null;
-    setConfirmGiveUp(false);
-    // 成 / 不成を選んでいる手は捨てる（確定した手順で諦める）
-    cancelChoice();
-    setJudging(true);
-    setError(null);
-    // 確定した手順だけ送る（確定前の手は捨てる）
-    const step = await requestGiveUp(drill, line, practice, screenSignal());
+    const step = await requestGiveUp(
+      drill,
+      effect.line,
+      effect.practice,
+      screenSignal(),
+    );
     // 画面を離れた。状態も「この回」の記録も触らない
     if (step.kind === 'aborted') return;
-    setJudging(false);
-    if (step.kind !== 'done') {
-      setError(step.text);
-      return;
-    }
-    const nextRecorded = practice ? recorded : step.result.verdict;
-    if (!practice) noteRecorded(step.result.verdict);
-    setSession(sessionOf(drill, line));
-    setMiss(null);
-    // エンジン準備待ちで残していた手は捨てた（上の `cancelChoice` と確定した手順で諦める）。待ちの印も消す
-    setUngradableAt(null);
-    setReveal({ ...step.result, practice, recorded: nextRecorded, played: line });
+    dispatch({ k: 'gaveUp', outcome: step });
   }
 
-  /** 判定に回す。`at` は答えた手を指した後のセッション（state の反映を待たずに読むので引数で受ける） */
-  async function answer(move: string, at: StudySession) {
+  /** 判定の通信 */
+  async function answer(effect: Extract<FlowEffect, { k: 'answer' }>) {
     if (!drill) return;
     // 🔒 初めて詰将棋の 1 手を指したら、判定のためのエンジンを用意する（同意の前なら同意を求める。prd/13 §5.5）
-    if (drill.kind === 'mate') requestDrillEngine();
-    setJudging(true);
-    setError(null);
-    setUngradableAt(null);
-    setMiss(null);
-    setConfirmGiveUp(false);
-    const practice = recorded !== null;
+    if (effect.prepareEngine) requestDrillEngine();
     const outcome = await requestAnswer(
       drill,
-      { line: [...line, move], ...scoring, ...(practice ? { practice: true } : {}) },
+      {
+        line: effect.line,
+        ...scoring,
+        ...(effect.practice ? { practice: true } : {}),
+      },
       assignee,
       screenSignal(),
     );
-    switch (outcome.kind) {
-      case 'aborted':
-        // 画面を離れた。状態も「この回」の記録（`noteRecorded`）も触らない
-        return;
-      case 'fail':
-        // 判定できなかった。**その手は盤から戻す**（指し直せるように）。ただしエンジンの準備（同意・ダウンロード）を
-        // 待つときだけ盤に残し、準備ができたら同じ手で判定し直す（下の effect）
-        setError(outcome.text);
-        if (outcome.waitEngineFrom !== null) setUngradableAt(outcome.waitEngineFrom);
-        else setSession(sessionOf(drill, line));
-        setJudging(false);
-        return;
-      case 'continue': {
-        // 詰みの指し継ぎ。受方の応手まで進めて次の手を待つ（prd/13 §5.2）
-        const advanced = [...line, move, outcome.reply];
-        setLine(advanced);
-        setSession(sessionOf(drill, advanced));
-        setJudging(false);
-        return;
-      }
-      case 'miss':
-        // 詰将棋で間違えた。**その手を取り消して同じ局面で考え直す**（prd/13 §5.2）。
-        // 記録は最初の間違いの 1 回（server が記録済み）。以後は練習で送る
-        if (!practice) noteRecorded('wrong');
-        setMiss({
-          reason: outcome.reason,
-          line: missLine(currentState(sessionOf(drill, line)!), move, outcome.refutation),
-        });
-        setSession(sessionOf(drill, line));
-        setJudging(false);
-        return;
-      case 'done': {
-        const nextRecorded = practice ? recorded : outcome.result.verdict;
-        if (!practice) noteRecorded(outcome.result.verdict);
-        setReveal({ ...outcome.result, practice, recorded: nextRecorded, played: [...line, move] });
-        setJudging(false);
-        return;
-      }
-    }
+    // 画面を離れた。状態も「この回」の記録（`noteRecorded`）も触らない
+    if (outcome.kind === 'aborted') return;
+    dispatch({ k: 'answered', move: effect.move, outcome });
   }
 
-  // エンジンの同意・ダウンロード・やり直しが済んだら、盤に残した手で判定し直す（prd/13 §7.1・2026-10-29）
+  // エンジンの同意・ダウンロード・やり直しが済んだら、盤に残した手で判定し直す（prd/13 §7.1・2026-10-29。`stepFlow` の `engine`）
   useEffect(() => {
-    if (ungradableAt === null || !pending || !session || judging) return;
-    if (!retriesAfterEngineReady(ungradableAt, enginePhase)) return;
-    void answer(pending, session);
-  }, [ungradableAt, enginePhase, pending, session, judging]);
+    if (ungradableAt !== null) dispatch({ k: 'engine', phase: enginePhase });
+  }, [ungradableAt, enginePhase, pending, judging]);
 
   /**
    * 自明だった（除外）。🔴 **応答を確かめてから次へ移る**（一覧の「除外を取り消す」と同じ形）——失敗を黙って飲んで
@@ -405,15 +356,20 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
   async function exclude() {
     if (!drill) return;
     const signal = screenSignal();
-    setError(null);
+    dispatch({ k: 'error', text: null });
     const result = await callApi(
-      client.api.drills[':kifuNo'][':moveNumber'][':kind'].exclude.$post({ param: refParam(drill) }),
-      { fallback: (status) => `自明だった問題として記録できませんでした (${status})` },
+      client.api.drills[':kifuNo'][':moveNumber'][':kind'].exclude.$post({
+        param: refParam(drill),
+      }),
+      {
+        fallback: (status) =>
+          `自明だった問題として記録できませんでした (${status})`,
+      },
     );
     // 待っている間に画面を離れた。離れた先から勝手に移らない
     if (signal.aborted) return;
     if (!result.ok) {
-      setError(result.error);
+      dispatch({ k: 'error', text: result.error });
       return;
     }
     onNext();
@@ -439,17 +395,27 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
   return (
     <div className="space-y-2">
       <RoundBar
-        solve={{ kifuNo: drill.kifuNo, moveNumber: drill.moveNumber, judging, onRestart: restart, onExclude: exclude }}
+        solve={{
+          kifuNo: drill.kifuNo,
+          moveNumber: drill.moveNumber,
+          judging,
+          onRestart: restart,
+          onExclude: exclude,
+        }}
       />
       <div className="flex items-center gap-2 flex-wrap">
         <h1 className="text-lg font-bold">
-          {drill.kind === 'mate' ? '詰ませてください' : 'ここで何を指すべきでしたか'}
+          {drill.kind === 'mate'
+            ? '詰ませてください'
+            : 'ここで何を指すべきでしたか'}
         </h1>
         {drill.kind === 'mate' && drill.matePlies !== null && (
           <span className="badge badge-ghost">{drill.matePlies}手で詰み</span>
         )}
         {drill.wrongBefore && !reveal && (
-          <span className="badge badge-warning badge-outline">以前間違えた</span>
+          <span className="badge badge-warning badge-outline">
+            以前間違えた
+          </span>
         )}
       </div>
 
@@ -463,14 +429,23 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
           baseState={replayed?.state ?? state!}
           baseKey={cursor ? `${cursor.line}:${cursor.position}` : '-'}
           discardKey={String(studyEpoch)}
-          baseLastMoveTo={replayed?.lastMove ? moveDestination(replayed.lastMove) : null}
+          baseLastMoveTo={
+            replayed?.lastMove ? moveDestination(replayed.lastMove) : null
+          }
           flipped={flipped}
           baseNav={replayNav}
           resetLabel="手順に戻る"
           boardLayout={{}}
           thresholds={thresholds}
         >
-          {(controls) => <ReplayControls lines={lines} cursor={cursor} navigation={controls} study={controls} />}
+          {(controls) => (
+            <ReplayControls
+              lines={lines}
+              cursor={cursor}
+              navigation={controls}
+              study={controls}
+            />
+          )}
         </StudyBoard>
       ) : (
         <>
@@ -492,18 +467,30 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
             <BoardWithHands
               state={replayed?.state ?? state}
               flipped={flipped}
-              lastMoveTo={replayed?.lastMove ? moveDestination(replayed.lastMove) : null}
+              lastMoveTo={
+                replayed?.lastMove ? moveDestination(replayed.lastMove) : null
+              }
               selection={replayed ? null : session?.selection}
               onSquareClick={onSquare}
               destinations={replayed ? null : selectionDestinations(session)}
-              promotionChoice={replayed ? null : pickerOf(session, choose, cancelChoice)}
+              promotionChoice={
+                replayed ? null : pickerOf(session, choose, cancelChoice)
+              }
               // 叩けるのは解いている側（下）の駒台だけ。相手の駒台は表示専用
-              onHandPieceClick={(side) => (side === bottomSide && !judging ? onHand : undefined)}
+              onHandPieceClick={(side) =>
+                side === bottomSide && !judging ? onHand : undefined
+              }
             />
           </div>
 
           {/* 手順の再生の送り（棋譜再生画面の ≪ ◀ ▶ ≫ と同じ並び。prd/13 §7.9） */}
-          {lines.length > 0 && <ReplayControls lines={lines} cursor={cursor} navigation={drillNav} />}
+          {lines.length > 0 && (
+            <ReplayControls
+              lines={lines}
+              cursor={cursor}
+              navigation={drillNav}
+            />
+          )}
         </>
       )}
 
@@ -556,7 +543,7 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
                 type="button"
                 className="btn btn-xs btn-ghost"
                 disabled={lineAfterUndoTurn(line) === null}
-                onClick={undoTurn}
+                onClick={() => dispatch({ k: 'undoTurn' })}
               >
                 1 手戻す
               </button>
@@ -575,7 +562,7 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
               type="button"
               className="btn btn-xs btn-ghost ms-auto"
               // 成 / 不成の選択待ちなら、まずその手の取り消し（ほかの操作と同じ振り替え。決定・2026-12-10）
-              onClick={() => (choosing ? cancelChoice() : setConfirmGiveUp(true))}
+              onClick={() => dispatch({ k: 'giveUpAsk' })}
             >
               答えを見る
             </button>
@@ -583,10 +570,18 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
           {confirmGiveUp && (
             // 確認の 2 ボタンだけを 1 行に並べる（スマホ幅で「やめる」が次の行に落ちないように）
             <div className="flex items-center gap-2 flex-nowrap w-full justify-end">
-              <button type="button" className="btn btn-xs btn-outline btn-error" onClick={giveUp}>
+              <button
+                type="button"
+                className="btn btn-xs btn-outline btn-error"
+                onClick={() => dispatch({ k: 'giveUp' })}
+              >
                 本当に答えを見る（不正解になります）
               </button>
-              <button type="button" className="btn btn-xs btn-ghost" onClick={() => setConfirmGiveUp(false)}>
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                onClick={() => dispatch({ k: 'giveUpCancel' })}
+              >
                 やめる
               </button>
             </div>
@@ -610,10 +605,8 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
   );
 }
 
-/** 出題局面 + 確定した手順からセッションを作る */
-function sessionOf(drill: Drill | null, line: string[]): StudySession | null {
-  if (!drill) return null;
-  const base = parseSfen(drill.sfen);
-  // 🔒 出題の盤は「ルールどおり」（`lib/study.ts`。prd/13 §7.1）
-  return base ? applyStudyMoves(base, line, 'rules') : null;
+/** 出題ごとに変わらないもの。出題局面が読めなければ null（画面は「表示できません」） */
+function setupOf(drill: Drill | null): FlowSetup | null {
+  const start = drill ? parseSfen(drill.sfen) : null;
+  return drill && start ? { start, kind: drill.kind } : null;
 }

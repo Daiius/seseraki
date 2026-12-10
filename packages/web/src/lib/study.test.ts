@@ -172,8 +172,12 @@ describe('駒を取る / 成る', () => {
    */
   describe('打った駒の成り', () => {
     /** ▲８八角×２二 で角を持ち駒にし、その角を５五へ打った状態 */
+    // 角を交換して先手番にし、持ち駒の角を打つ（手番側のルールどおりの手）
     const dropped = () =>
-      tapSquare(tapHand(applyStudyMoves(initial, ['8h2b']), 'sente', 'B'), sq('5e'));
+      tapSquare(
+        tapHand(applyStudyMoves(initial, ['7g7f', '3c3d', '8h2b+', '3a2b']), 'sente', 'B'),
+        sq('5e'),
+      );
 
     it('駒打ちの直後も成らせられ、もう一度押せば戻る', () => {
       const s = dropped();
@@ -228,7 +232,7 @@ describe('駒を取る / 成る', () => {
 
   /** 🔴 回帰: 盤上の手の成り / 不成は従来どおり（採点の対象からも外れない） */
   it('盤上の手を成らせても採点の対象のまま', () => {
-    const promoted = togglePromotion(applyStudyMoves(initial, ['8h2b']));
+    const promoted = togglePromotion(applyStudyMoves(initial, ['7g7f', '3c3d', '8h2b']));
     expect(lastMove(promoted)).toBe('8h2b+');
     expect(isLastMovePromoted(promoted)).toBe(true);
     expect(lastMoveGradeTarget(promoted)?.move).toBe('8h2b+');
@@ -319,14 +323,14 @@ describe('駒台での受け渡し', () => {
     let s = tapSquare(createStudySession(initial), sq('7g'));
     s = tapHand(s, 'sente'); // 受け皿へ移す
     s = tapHand(s, 'sente', 'P'); // その歩を選ぶ
-    s = tapSquare(s, sq('5e'));
-    expect(lastMove(s)).toBe('P*5e');
-    expect(pieceAt(currentState(s), sq('5e'))).toEqual({ kind: 'P', side: 'sente' });
+    s = tapSquare(s, sq('7e')); // 7 筋は歩が無いので二歩にならない
+    expect(lastMove(s)).toBe('P*7e');
+    expect(pieceAt(currentState(s), sq('7e'))).toEqual({ kind: 'P', side: 'sente' });
     expect(handCount(currentState(s), 'sente', 'P')).toBe(0);
     // 手番側の駒を打ったので手番が進む（盤上の駒を動かしたときと同じ規則）
     expect(currentState(s).sideToMove).toBe('gote');
     // 打った手はそのまま採点の対象になる
-    expect(lastMoveGradeTarget(s)?.move).toBe('P*5e');
+    expect(lastMoveGradeTarget(s)?.move).toBe('P*7e');
   });
 
   it('相手側の持ち駒を打っても手番は進まない（指し手ではなく編集）', () => {

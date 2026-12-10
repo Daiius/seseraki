@@ -6,15 +6,10 @@ import { callApi } from '../lib/callApi';
 import { BoardWithHands, handSidesOf, pickerOf } from './BoardGrid';
 import {
   applyStudyMoves,
-  cancelPromotion,
-  choosePromotion,
   currentState,
   isChoosingPromotion,
   lastMove,
-  resolvePromotion,
   selectionDestinations,
-  tapHand,
-  tapSquare,
   type StudySession,
 } from '../lib/study';
 import { useDrillScoring } from '../lib/drillScoring';
@@ -42,7 +37,7 @@ import { RoundBar } from './DrillRoundBar';
 import { refreshDaily } from '../lib/drillDaily';
 import { Result, type Shown } from './DrillResult';
 import { ReplayControls, ReplayLines, type ReplayNav } from './DrillReplay';
-import { routeNav, type NavInput } from '../lib/boardNav';
+import { createShell, NO_KEYS, shellCanNav, SOLVE_POLICY, stepShell, type ShellContext, type ShellEvent } from '../lib/boardShell';
 import { useNavKeys } from '../lib/useNavKeys';
 import {
   cursorState,
@@ -200,29 +195,33 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
   /** 解答後、検討していないときの手送り（手順の再生。ボタンとキーは検討盤（`StudyBoard`）が `routeNav` で振り分ける。prd/13 §7.12） */
   const replayNav: BaseNav = { can: (action) => canStep(lines, cursor, action), go: (action) => replayGo(action) };
   /**
-   * 解く前の手送り（不正解の後の手順の再生）。🔒 **検討盤と同じ振り分け**（`routeNav`。決定・2026-12-10）——
-   * 成 / 不成の選択待ちなら、送りの行・← → Home End・Escape のどれもその手の取り消し
+   * 解く前の盤（prd/13 §7.1）。🔒 **盤の殻（`lib/boardShell.ts`）を検討盤と共用する**——違いは方針だけ（`SOLVE_POLICY`:
+   * ルールどおりに指し、指し終えたら判定を頼む。手順は持たず、◀ ▶ は不正解の後の手順の再生）。
+   * 成 / 不成の選択待ちの振り替え（盤・駒台・送りの行・← → Home End・Escape のどれも取り消し）も殻が持つ（決定・2026-12-10）
    */
-  const drillRoute = (input: NavInput) =>
-    routeNav({ studying: false, replaying: false, choosing, canUndo: false, canRedo: false }, input, (action) =>
-      canStep(lines, cursor, action),
-    );
-  const drillGo = (input: NavInput) => {
-    const route = drillRoute(input);
-    if (route?.kind === 'cancelChoice') cancelChoice();
-    else if (route?.kind === 'base') replayGo(route.action);
-  };
+  const solveCtx: ShellContext = { replayPv: [], baseCan: (action) => canStep(lines, cursor, action) };
+  const solveShell = (from: StudySession) => createShell(from, NO_KEYS);
+  /** 殻に 1 つ操作を渡し、結果（盤・判定の依頼・手順の再生）を反映する。何かが起きたかを返す */
+  function solveEvent(from: StudySession, ev: ShellEvent): boolean {
+    const step = stepShell(solveShell(from), ev, solveCtx, SOLVE_POLICY);
+    if (step.state.session !== from) setSession(step.state.session);
+    for (const effect of step.effects) {
+      if (effect.k === 'submit') void answer(effect.move, effect.session);
+      else if (effect.k === 'base') replayGo(effect.action);
+    }
+    return step.state.session !== from || step.effects.length > 0;
+  }
   const drillNav: ReplayNav = {
     studying: false,
-    canNav: (action) => drillRoute(action) !== null,
-    nav: drillGo,
+    canNav: (action) => session !== null && shellCanNav(solveShell(session), SOLVE_POLICY, solveCtx, action),
+    nav: (action) => {
+      if (session) solveEvent(session, { k: 'nav', input: action, via: 'button' });
+    },
   };
   // 解答後のキーは検討盤（`StudyBoard`）が 1 本で受ける
-  useNavKeys(!reveal && (lines.length > 0 || choosing), (input) => {
-    const handled = drillRoute(input) !== null;
-    drillGo(input);
-    return handled;
-  });
+  useNavKeys(!reveal && (lines.length > 0 || choosing), (input) =>
+    session !== null && solveEvent(session, { k: 'nav', input, via: 'key' }),
+  );
   /**
    * 解答後に手順を叩いた回数。🔒 **手順を叩いたら検討を捨ててその手順の再生へ戻る**（prd/13 §7.12）——
    * いま再生している手順を叩いても位置は変わらないので、これを検討盤の `discardKey` に渡して作り直させる（検討中でも捨てる）
@@ -255,17 +254,14 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
    */
   function onSquare(square: SquareRef) {
     if (!session || reveal || judging) return;
-    if (choosing) return cancelChoice();
-    const from = settledSession();
-    played(resolvePromotion(from, tapSquare(from, square)));
+    // 成 / 不成を選んでいる間は殻が取り消しに振り替える（残した手を捨てる前に。選択待ちの手も確定前の手なので）
+    solveEvent(choosing ? session : settledSession(), { k: 'square', square });
   }
 
   function onHand(kind: HandPieceKind) {
     if (!session || reveal || judging) return;
-    // 成 / 不成を選んでいる間に駒台を叩いたら、選択肢の外を叩いたのと同じく取り消す
-    if (choosing) return cancelChoice();
-    const from = settledSession();
-    setSession(tapHand(from, currentState(from).sideToMove, kind));
+    const from = choosing ? session : settledSession();
+    solveEvent(from, { k: 'hand', side: currentState(from).sideToMove, kind });
   }
 
   /**
@@ -278,31 +274,14 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
     return sessionOf(drill, line)!;
   }
 
-  /** 叩いた結果（成り方は決めてある）。手が 1 つ増えていて、成 / 不成の選択待ちでなければ判定へ回す */
-  function played(next: StudySession) {
-    const move = next.steps.length > line.length + 1 ? lastMove(next) : null;
-    if (!move || isChoosingPromotion(next)) {
-      setSession(next);
-      return;
-    }
-    submit(next);
-  }
-
-  /** 盤の上の成 / 不成を選んだ */
+  /** 盤の上の成 / 不成を選んだ（選び終えたら殻が判定を頼む） */
   function choose(promote: boolean) {
-    if (!session) return;
-    submit(choosePromotion(session, promote));
+    if (session) solveEvent(session, { k: 'choose', promote });
   }
 
   /** 選択肢の外を叩いた。**その手を取り消す**（指す前の局面へ。選択も解く） */
   function cancelChoice() {
-    if (session) setSession(cancelPromotion(session));
-  }
-
-  /** 盤の最後の手で答える */
-  function submit(next: StudySession) {
-    setSession(next);
-    void answer(lastMove(next)!, next);
+    if (session) solveEvent(session, { k: 'cancelChoice' });
   }
 
   /** 確定した手順まで盤を戻す（間違えた手・確定前の手を捨てる） */

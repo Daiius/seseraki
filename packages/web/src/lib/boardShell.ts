@@ -73,6 +73,9 @@ export interface ShellPolicy {
 export const STUDY_POLICY: ShellPolicy = { onMove: 'study', history: true };
 export const SOLVE_POLICY: ShellPolicy = { onMove: 'submit', history: false };
 
+/** 持ち主の局面の鍵を使わない画面（出題の解く前。盤は持ち主が `line` から作り直す） */
+export const NO_KEYS: ShellKeys = { baseKey: '', discardKey: '' };
+
 /** その時点の外の事情（殻の state ではないもの） */
 export interface ShellContext {
   /** 再生している候補の読み筋（評価が済んでいなければ空） */

@@ -106,6 +106,9 @@ export interface StudyStep {
    * 採点は「1 手前の局面の最善」と「その手を指した結果」を突き合わせるので、
    * **局面が `move` の結果と一致しないと比較そのものが嘘になる**。
    * → **state を増やさずフラグ 1 つ**で、採点の可否だけを分ける。
+   *
+   * 🔴 **手番側のルールどおりの手でない段も false**（`isRuleMove`。決定・2026-12-10）。手番でない側の駒を動かした段は
+   * 配置の調整で、手番側の最善と比べる意味が無い。動けないマスへの移動・二歩なども同じ。
    */
   faithful: boolean;
 }
@@ -176,6 +179,25 @@ export function isStudying(session: StudySession): boolean {
 /** 現在位置の段に至った盤上の手（無ければ null） */
 export function lastMove(session: StudySession): string | null {
   return session.steps[session.cursor].move;
+}
+
+/** 盤の持ち主が今見ている局面の鍵（`StudyBoard` の props） */
+export interface StudyBaseKeys {
+  baseKey: string;
+  discardKey: string;
+}
+
+/**
+ * 盤の持ち主の局面が変わったとき、検討を作り直すか。
+ *
+ * - `discardKey` が変わったら、検討中でも捨てる（出題の解答後に手順を叩いた。prd/13 §7.12）
+ * - `baseKey` が変わったら、検討していなければ作り直す
+ * - 🔴 **検討中は `baseKey` が変わっても捨てない**（決定・2026-12-10）。検討中は手送りできないので、変わるのは解析の更新
+ *   （辿っていた読み筋が短くなる・消える）だけで、検討を抜けるのは「棋譜に戻る」だけ（prd/12 §3.1）。戻ったときに作り直す
+ */
+export function shouldRecreateStudy(seen: StudyBaseKeys, now: StudyBaseKeys, studying: boolean): boolean {
+  if (seen.discardKey !== now.discardKey) return true;
+  return seen.baseKey !== now.baseKey && !studying;
 }
 
 /** 1 手戻せるか（◀ の有効・無効） */
@@ -290,25 +312,40 @@ export function tapSquare(session: StudySession, square: SquareRef): StudySessio
       : session;
   }
 
+  if (sel.kind === 'square' && sameSquare(sel.square, square)) return { ...session, selection: null };
+
+  // 🔴 **自由編集では玉のいるマスは行き先にならない**（決定・2026-12-10）。移しても打っても玉は持ち駒に入らず盤から消える
+  // ——駒台へ移す経路を止めた理由（{@link canPutSelectionOnHand}）と同じ。`rules` は `acceptsSquareTap` が行き先を決める
+  if (session.mode === 'free' && pieceAt(state, square)?.kind === 'K') return { ...session, selection: null };
+
   if (sel.kind === 'square') {
-    if (sameSquare(sel.square, square)) return { ...session, selection: null };
     const piece = pieceAt(state, sel.square);
     if (!piece) return { ...session, selection: null };
-    const moved = movePiece(state, sel.square, square);
-    return push(
-      session,
-      advanceTurn(moved, piece.side, state),
-      usiMoveOf(sel.square, square),
-    );
+    const next = advanceTurn(movePiece(state, sel.square, square), piece.side, state);
+    const move = usiMoveOf(sel.square, square);
+    return push(session, next, move, isRuleMove(state, next, move));
   }
 
   // 持ち駒から打つ
-  const dropped = dropFromHand(state, sel.side, sel.piece, square);
-  return push(
-    session,
-    advanceTurn(dropped, sel.side, state),
-    usiDropOf(sel.piece, square),
-  );
+  const next = advanceTurn(dropFromHand(state, sel.side, sel.piece, square), sel.side, state);
+  const move = usiDropOf(sel.piece, square);
+  return push(session, next, move, isRuleMove(state, next, move));
+}
+
+/**
+ * `move` が `before` の**手番側のルールどおりの手**で、適用した結果が `after` と一致するか（{@link StudyStep.faithful}）。
+ * 行き先が `shared` の指せるマス（`moveDestinations` / `dropDestinations`）の中で、成るなら成れる手。
+ * 手番でない側の駒を動かした段は、`applyMove` がその手を読み飛ばすので一致しない。打った駒を成らせた段も一致しない
+ */
+function isRuleMove(before: BoardState, after: BoardState, move: string): boolean {
+  const drop = move.match(/^([PLNSGBR])\*([1-9][a-i])$/);
+  const to = squareOfUsi(drop ? drop[2] : move.slice(2, 4));
+  const destinations = drop
+    ? dropDestinations(before, before.sideToMove, drop[1] as HandPieceKind)
+    : moveDestinations(before, squareOfUsi(move.slice(0, 2)));
+  if (!destinations.some((d) => sameSquare(d, to))) return false;
+  if (move.endsWith('+') && !canPromoteMove(before, move)) return false;
+  return positionSfen(applyMove(before, move)) === positionSfen(after);
 }
 
 /**
@@ -614,7 +651,7 @@ function promotionRetry(
     // 成れない駒（金）は `setPromoted` が何もしないので、同一性で弾ける
     if (next === last.state) return null;
     // 成らせた段は `move` の適用結果と一致しない → 採点の対象外。戻せば一致に戻る
-    return { state: next, move, faithful: nowPromoted };
+    return { state: next, move, faithful: isRuleMove(prevStep.state, next, move) };
   }
 
   if (!/^[1-9][a-i][1-9][a-i]\+?$/.test(move)) return null;
@@ -629,11 +666,9 @@ function promotionRetry(
   if (!promoted && unpromoted(piece.kind) !== piece.kind) return null;
 
   const moved = movePiece(prevStep.state, from, to, { promote: !promoted });
-  return {
-    state: advanceTurn(moved, piece.side, prevStep.state),
-    move: usiMoveOf(from, to, !promoted),
-    faithful: true,
-  };
+  const state = advanceTurn(moved, piece.side, prevStep.state);
+  const retried = usiMoveOf(from, to, !promoted);
+  return { state, move: retried, faithful: isRuleMove(prevStep.state, state, retried) };
 }
 
 /**

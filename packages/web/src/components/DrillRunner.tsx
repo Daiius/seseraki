@@ -40,7 +40,6 @@ import {
 } from '../lib/drillFlow';
 import {
   createShell,
-  NO_KEYS,
   shellCanNav,
   SOLVE_POLICY,
   stepShell,
@@ -242,7 +241,7 @@ export function DrillRunner({
     canNav: (action) =>
       session !== null &&
       shellCanNav(
-        createShell(session, NO_KEYS),
+        createShell(session),
         SOLVE_POLICY,
         { baseCan: (a) => canStep(lines, cursor, a) },
         action,

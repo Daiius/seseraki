@@ -26,7 +26,6 @@ import {
 } from './study';
 import {
   createShell,
-  NO_KEYS,
   SOLVE_POLICY,
   stepShell,
   type ShellContext,
@@ -227,7 +226,7 @@ export function stepFlow(
   /** 殻に渡す。判定の依頼は判定の開始に、手送りは手順の再生の依頼に */
   const toShell = (from: DrillFlow, shellEv: ShellEvent): FlowStep => {
     const step = stepShell(
-      createShell(from.session, NO_KEYS),
+      createShell(from.session),
       shellEv,
       shellCtx,
       SOLVE_POLICY,

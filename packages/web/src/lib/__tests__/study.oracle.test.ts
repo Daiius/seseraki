@@ -90,6 +90,7 @@ import {
   type SquareRef,
 } from 'shared';
 import * as study from '../study';
+import { STUDY_RULES as R } from '../boardShell';
 
 // --- 起点 ---
 //
@@ -118,7 +119,10 @@ type Op =
   | { k: 'tap'; pick: Pick; n: number }
   | { k: 'hand'; who: 'mover' | 'other'; piece: number; raw: boolean }
   | { k: 'undo' | 'redo' | 'undoAll' | 'redoAll' | 'toggleTurn' | 'togglePromotion' | 'reset' | 'cancel' }
-  | { k: 'choose'; promote: boolean };
+  | { k: 'choose'; promote: boolean }
+  /** 読み筋（手番側から交互に `len` 手。`n` で手を選ぶ）の先頭 `depth` 手を確定する */
+  | { k: 'replay'; n: number; len: number; depth: number }
+  | { k: 'clear' };
 
 interface History {
   start: number;
@@ -161,6 +165,11 @@ const opArb: fc.Arbitrary<Op> = fc.oneof(
     }),
   },
   { weight: 2, arbitrary: fc.record({ k: fc.constant('choose' as const), promote: fc.boolean() }) },
+  {
+    weight: 2,
+    arbitrary: fc.record({ k: fc.constant('replay' as const), n: fc.nat(30), len: fc.nat(3), depth: fc.nat(4) }),
+  },
+  { weight: 1, arbitrary: fc.record({ k: fc.constant('clear' as const) }) },
 );
 
 const historyArb: fc.Arbitrary<History> = fc.record({
@@ -175,7 +184,9 @@ type Action =
   | { k: 'tap'; square: SquareRef }
   | { k: 'hand'; side: Side; piece: HandPieceKind | null }
   | { k: 'undo' | 'redo' | 'undoAll' | 'redoAll' | 'toggleTurn' | 'togglePromotion' | 'reset' | 'cancel' }
-  | { k: 'choose'; promote: boolean };
+  | { k: 'choose'; promote: boolean }
+  | { k: 'replay'; pv: string[]; depth: number }
+  | { k: 'clear' };
 
 interface Plan {
   start: BoardState;
@@ -396,6 +407,24 @@ const stepModel = (m: MSession, a: Action, tags: Set<string>): MSession => {
       if (m.choosing === null) return m;
       tags.add('choice-cancelled');
       return { ...m.choosing, sel: null };
+    case 'clear':
+      if (m.sel !== null) tags.add('selection-cleared');
+      return { ...m, sel: null };
+    case 'replay': {
+      // 読み筋の手は 1 手 1 段で積む（手番側の手。局面は `applyMove` の結果そのもの）。積まなければ何も変えない
+      const n = Math.min(a.depth, a.pv.length);
+      if (n <= 0) {
+        tags.add('replay-nothing');
+        return m;
+      }
+      tags.add('replay-committed');
+      let next: MSession = m;
+      for (const move of a.pv.slice(0, n)) {
+        const steps = [...next.steps.slice(0, next.cursor + 1), { state: applyMove(cur(next), move), move, kind: 'move' as const }];
+        next = { ...next, steps, cursor: steps.length - 1 };
+      }
+      return { ...next, sel: null };
+    }
   }
 };
 
@@ -452,6 +481,8 @@ interface View {
   dests: string[] | null;
   /** 直前の手の成り方（`promotionNeedOf`）。起点・編集の段は none */
   need: 'none' | 'choose' | 'must';
+  /** 今の位置のコマの盤上の手（直前手の強調） */
+  last: string | null;
 }
 
 const destKeys = (list: SquareRef[] | null) => (list === null ? null : list.map(usiSq).sort());
@@ -480,6 +511,7 @@ const viewOf = (m: MSession): View => {
         : mustPromoteMove(prev, step.move)
           ? 'must'
           : 'choose',
+    last: step.move,
   };
 };
 
@@ -567,6 +599,25 @@ const handAction = (m: MSession, op: Extract<Op, { k: 'hand' }>): Action => {
   return trayShown ? { k: 'hand', side, piece: null } : { k: 'undo' };
 };
 
+/** 手番側から交互に `len` 手の読み筋（`shared` の指せるマスから。玉を取る手・適用できない手は除く。成らなければいけない手は成る） */
+const pvOf = (start: BoardState, n: number, len: number): string[] => {
+  const pv: string[] = [];
+  let s = start;
+  for (let i = 0; i < len; i++) {
+    const moves: string[] = [];
+    for (const q of squaresWhere(s, (q) => pieceAt(s, q)?.side === s.sideToMove))
+      for (const d of moveDestinations(s, q)) if (!isKingAt(s, d)) moves.push(`${usiSq(q)}${usiSq(d)}`);
+    for (const k of HAND_KINDS)
+      if (handCount(s, s.sideToMove, k) > 0) for (const d of dropDestinations(s, s.sideToMove, k)) moves.push(`${k}*${usiSq(d)}`);
+    if (moves.length === 0) break;
+    const raw = moves[(n + i) % moves.length];
+    const move = mustPromoteMove(s, raw) ? `${raw}+` : raw;
+    pv.push(move);
+    s = applyMove(s, move);
+  }
+  return pv;
+};
+
 const resolve = (h: History): Plan => {
   const start = parseSfen(START_SFENS[h.start])!;
   let m = fresh(h.mode, start);
@@ -575,7 +626,9 @@ const resolve = (h: History): Plan => {
     let a: Action;
     if (m.choosing !== null && op.k !== 'choose') a = { k: 'cancel' };
     else if (op.k === 'tap') a = { k: 'tap', square: pickSquare(m, op.pick, op.n) };
-    else if (op.k === 'hand') a = handAction(m, op); else if (op.k === 'toggleTurn' && h.mode === 'rules') a = { k: 'redo' };
+    else if (op.k === 'hand') a = handAction(m, op);
+    else if (op.k === 'replay') a = { k: 'replay', pv: pvOf(cur(m), op.n, op.len), depth: op.depth };
+    else if (op.k === 'toggleTurn' && h.mode === 'rules') a = { k: 'redo' };
     else a = op;
     actions.push(a);
     m = stepModel(m, a, new Set());
@@ -594,46 +647,51 @@ const observeSession = (s: study.StudySession): View => {
   return {
     sfens: s.steps.map((x) => positionSfen(x.state)),
     moves: s.steps.map((x) => x.move),
-    cursor: s.cursor,
+    cursor: R.cursor(s),
     sel: sel === null ? null : sel.kind === 'square' ? { kind: 'square', square: { ...sel.square } } : { ...sel },
-    choosing: study.isChoosingPromotion(s),
-    studying: study.isStudying(s),
-    canUndo: study.canUndo(s),
-    canRedo: study.canRedo(s),
+    choosing: R.choosing(s),
+    studying: R.studying(s),
+    canUndo: R.canUndo(s),
+    canRedo: R.canRedo(s),
     canToggle: study.canTogglePromotion(s),
     promoted: study.isLastMovePromoted(s),
     grade: grade === null ? null : { move: grade.move, base: grade.target.sfen },
-    pieces: countPieces(study.currentState(s)),
-    trayShown: study.canPutSelectionOnHand(s),
+    pieces: countPieces(R.position(s) as BoardState),
+    trayShown: R.canPutOnHand(s),
     dests: destKeys(study.selectionDestinations(s)),
     need: study.promotionNeedOf(s),
+    last: R.lastMove(s),
   };
 };
 
 const apply = (s: study.StudySession, a: Action): study.StudySession => {
   switch (a.k) {
     case 'tap':
-      return study.resolvePromotion(s, study.tapSquare(s, a.square));
+      return R.tapSquare(s, a.square);
     case 'hand':
-      return study.tapHand(s, a.side, a.piece ?? undefined);
+      return R.tapHand(s, a.side, a.piece ?? undefined);
     case 'undo':
-      return study.undo(s);
+      return R.undo(s);
     case 'redo':
-      return study.redo(s);
+      return R.redo(s);
     case 'undoAll':
-      return study.undoAll(s);
+      return R.undoAll(s);
     case 'redoAll':
-      return study.redoAll(s);
+      return R.redoAll(s);
     case 'toggleTurn':
-      return study.toggleTurn(s);
+      return R.toggleTurn(s);
     case 'togglePromotion':
-      return study.togglePromotion(s);
+      return R.togglePromotion(s);
     case 'reset':
-      return study.resetStudy(s);
+      return R.reset(s);
     case 'choose':
-      return study.choosePromotion(s, a.promote);
+      return R.choosePromotion(s, a.promote);
     case 'cancel':
-      return study.cancelPromotion(s);
+      return R.cancelPromotion(s);
+    case 'replay':
+      return R.commitReplay(s, a.pv, a.depth);
+    case 'clear':
+      return R.clearSelection(s);
   }
 };
 
@@ -705,6 +763,7 @@ const checkLine = compare(LAW_LINE, (v) => ({
   sfens: v.sfens,
   moves: v.moves,
   cursor: v.cursor,
+  last: v.last,
   studying: v.studying,
   canUndo: v.canUndo,
   canRedo: v.canRedo,
@@ -785,6 +844,9 @@ const STATES = [
   'put-on-tray',
   'empty-hand-tapped',
   'retry-refused',
+  'replay-committed',
+  'replay-nothing',
+  'selection-cleared',
 ];
 
 const reached = (_plan: Plan, _trace: ReadonlyArray<Observation>, expected: Expected) =>
@@ -961,6 +1023,25 @@ constructed.push(
   },
 );
 
+constructed.push({
+  name: 'free: a line is committed after undo, and a selection is cleared',
+  enters: ['replay-committed', 'replay-nothing', 'redo-dropped', 'selection-cleared'],
+  build: (h): History => ({
+    ...h,
+    start: 0,
+    mode: 'free',
+    ops: [
+      { k: 'replay', n: 0, len: 3, depth: 2 },
+      { k: 'undo' },
+      { k: 'replay', n: 5, len: 2, depth: 1 },
+      { k: 'replay', n: 0, len: 2, depth: 0 },
+      { k: 'replay', n: 0, len: 0, depth: 3 },
+      tapAny('7g'),
+      { k: 'clear' },
+    ],
+  }),
+});
+
 const histories = {
   arbitrary: historyArb,
   states: STATES,
@@ -982,6 +1063,9 @@ oracleProperty({
   id: 'study-pieces-kept',
   owns: [
     'src/lib/study.ts#createStudySession',
+    'src/lib/study.ts#commitReplay',
+    'src/lib/study.ts#clearSelection',
+    'src/lib/boardShell.ts#STUDY_RULES',
     'src/lib/study.ts#tapSquare',
     'src/lib/study.ts#tapHand',
     'src/lib/study.ts#undo',
@@ -1030,6 +1114,9 @@ oracleProperty({
   id: 'study-grade-only-rule-moves',
   owns: [
     'src/lib/study.ts#createStudySession',
+    'src/lib/study.ts#commitReplay',
+    'src/lib/study.ts#clearSelection',
+    'src/lib/boardShell.ts#STUDY_RULES',
     'src/lib/study.ts#tapSquare',
     'src/lib/study.ts#tapHand',
     'src/lib/study.ts#undo',
@@ -1078,6 +1165,9 @@ oracleProperty({
   id: 'study-single-line',
   owns: [
     'src/lib/study.ts#createStudySession',
+    'src/lib/study.ts#commitReplay',
+    'src/lib/study.ts#clearSelection',
+    'src/lib/boardShell.ts#STUDY_RULES',
     'src/lib/study.ts#tapSquare',
     'src/lib/study.ts#tapHand',
     'src/lib/study.ts#undo',
@@ -1125,6 +1215,9 @@ oracleProperty({
   id: 'study-noop-and-immutable',
   owns: [
     'src/lib/study.ts#createStudySession',
+    'src/lib/study.ts#commitReplay',
+    'src/lib/study.ts#clearSelection',
+    'src/lib/boardShell.ts#STUDY_RULES',
     'src/lib/study.ts#tapSquare',
     'src/lib/study.ts#tapHand',
     'src/lib/study.ts#undo',
@@ -1172,6 +1265,9 @@ oracleProperty({
   id: 'study-rules-mode',
   owns: [
     'src/lib/study.ts#createStudySession',
+    'src/lib/study.ts#commitReplay',
+    'src/lib/study.ts#clearSelection',
+    'src/lib/boardShell.ts#STUDY_RULES',
     'src/lib/study.ts#tapSquare',
     'src/lib/study.ts#tapHand',
     'src/lib/study.ts#undo',
@@ -1219,6 +1315,9 @@ oracleProperty({
   id: 'study-promotion',
   owns: [
     'src/lib/study.ts#createStudySession',
+    'src/lib/study.ts#commitReplay',
+    'src/lib/study.ts#clearSelection',
+    'src/lib/boardShell.ts#STUDY_RULES',
     'src/lib/study.ts#tapSquare',
     'src/lib/study.ts#tapHand',
     'src/lib/study.ts#undo',
@@ -1266,6 +1365,9 @@ oracleProperty({
   id: 'study-free-selection',
   owns: [
     'src/lib/study.ts#createStudySession',
+    'src/lib/study.ts#commitReplay',
+    'src/lib/study.ts#clearSelection',
+    'src/lib/boardShell.ts#STUDY_RULES',
     'src/lib/study.ts#tapSquare',
     'src/lib/study.ts#tapHand',
     'src/lib/study.ts#undo',

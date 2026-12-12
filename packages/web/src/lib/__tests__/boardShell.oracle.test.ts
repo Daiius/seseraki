@@ -1,9 +1,17 @@
 /**
  * 盤の殻（`lib/boardShell.ts`）の oracle（TanStack Oracles。実験・枝 try/oracles）。
  *
- * 盤を出す画面はどれも殻を通す。画面ごとの違いは方針だけで渡す: 検討盤（棋譜詳細・出題の解答後）は自由編集で
- * 手順を積み（`STUDY_POLICY`）、出題の解く前はルールどおりに指して判定に送る（`SOLVE_POLICY`）。どちらの方針でも
- * 成り立つ約束と、方針ごとの約束を分けて書く。
+ * 盤を出す画面はどれも殻を通す。画面ごとの違いは方針だけで渡す: 検討盤（棋譜詳細・出題の解答後）は手順を積み
+ * （`STUDY_POLICY`）、出題の解く前は指したら判定に送る（`SOLVE_POLICY`）。殻は盤の規則を方針の `rules` 越しにだけ
+ * 呼び、規則の中身（駒の動き・成り・手順）は知らない。殻が受け持つのは組み立て: いつどの規則を呼び、画面に何を頼むか。
+ *
+ * ```ts
+ * stepShell(選択待ち, { k: 'nav', input: 'back' }, ctx, STUDY_POLICY)   // → 選択待ちの手の取り消し（undo ではない）
+ * stepShell(再生中, { k: 'square', … }, ctx, STUDY_POLICY)              // → 再生位置までを手順に積んでから叩く
+ * stepShell(再生中, { k: 'reset' }, ctx, STUDY_POLICY)                  // → 積まずに捨てる
+ * stepShell(指し終えた, { k: 'square', … }, ctx, SOLVE_POLICY)         // → その手の判定を 1 回頼む（submit）
+ * shellAfterBase(検討中, 持ち主の局面だけ変わった, STUDY_POLICY)         // → null（検討を捨てない）
+ * ```
  *
  * どの方針でも成り立つ約束。
  * - 成 / 不成の選択待ちの間は、選ぶ・取り消す・「戻る」以外のどの操作もその手の取り消しになる（手送りも。prd/12 §3.2）。
@@ -17,64 +25,93 @@
  * - 出題の解く前: 手順を持たないので、手送りはいつも持ち主の手送り（手順の再生）。手を指し終えたら（成 / 不成を
  *   選んだら）、その手の判定を 1 回だけ依頼する。
  *
- * 範囲外。盤そのものの選択・手・undo / redo の中身は study.oracle、手送りの表は boardNav.oracle が見る。
- * ここではそれらを部品として使い、殻がどう組み合わせて呼ぶかを見る。出題の判定の後の流れ（不正解・答えを見る）は
- * drillFlow.oracle が見る。
+ * 盤の規則の代わりに、テスト用の単純な盤（下の `TOY`）を方針に渡す。局面は数で、叩いたマスの番号で「何も起きない・
+ * 選ぶ・指す・選択待ちになる」が決まる。model も driver も同じ盤を使うが、これはテストのコードで本番ではない。
+ * 🔒 **model は本番（`lib/study.ts`・`lib/boardShell.ts`）を import しない**（ORC-002）。
+ *
+ * 範囲外。本物の盤の規則は study.oracle、手送りの表は boardNav.oracle、出題の判定の後の流れは drillFlow.oracle が見る。
+ * 殻と本物の規則をつないだ形は drillFlow.oracle（出題の解く前）が通しで見る。
  */
 import fc from 'fast-check';
 import { differs, oracleProperty, pass, type Observation, type Verdict } from '@tanstack/oracles';
-import {
-  applyMove,
-  createInitialState,
-  handCount,
-  moveDestinations,
-  parseSfen,
-  pieceAt,
-  positionSfen,
-  type BoardState,
-  type HandPieceKind,
-  type Side,
-  type SquareRef,
-} from 'shared';
+import type { HandPieceKind, Side, SquareRef } from 'shared';
 import type { NavAction } from '../keyboardNav';
 import type { NavInput, NavVia } from '../boardNav';
-import * as study from '../study';
 import * as shell from '../boardShell';
 
-// --- 起点 ---
+// --- テスト用の盤 ---
+//
+// 局面は数。選択はマスの番号（0〜80）か持ち駒（100 + 駒の番号、後手は +10）。
+// - 選択が無いとき: 3 の倍数のマスは何も起きない。それ以外は選ぶ。持ち駒は選ぶ
+// - 選んでいるとき: 同じものは選択を解く。それ以外のマスは「指す」（局面を積む）。選んだ番号と叩いた番号の和が
+//   4 の倍数なら選択待ち（不成の形で仮に積み、指す前の手順を覚える）
+// - 受け皿: 盤の駒を選んでいて、その番号が 5 の倍数でないとき（5 の倍数は玉の代わり）だけ出る。叩くと局面を積む
+// どの操作も、何も起きなければ同じ参照を返す（本物の規則の約束と同じ形）。
 
-const START_SFENS = [
-  positionSfen(createInitialState()),
-  positionSfen(['7g7f', '3c3d', '8h2b+', '3a2b', 'B*4e', 'B*6e'].reduce((s, m) => applyMove(s, m), createInitialState())),
-  '4k4/P8/9/4S4/9/9/7p1/9/4K4 b NGp 1',
-] as const;
-const HAND_KINDS = ['P', 'L', 'N', 'S', 'G', 'B', 'R'] as const;
-const NAV: NavAction[] = ['back', 'forward', 'first', 'last'];
+interface Toy {
+  steps: number[];
+  cursor: number;
+  sel: number | null;
+  choice: { steps: number[]; cursor: number } | null;
+}
 
-const usiSq = ({ row, col }: SquareRef) => `${9 - col}${String.fromCharCode(97 + row)}`;
-const sqOfIndex = (n: number): SquareRef => ({ row: Math.floor(n / 9) % 9, col: n % 9 });
-
-/**
- * 評価の読み筋の代わり（テストの道具）。今の局面から、手番側の最初に動ける駒を最初の行き先へ動かす、を 3 手。
- * エンジンの読み筋と同じく、その局面から指せる手の並び
- */
-const pvOf = (state: BoardState): string[] => {
-  const pv: string[] = [];
-  let s = state;
-  for (let i = 0; i < 3; i++) {
-    let found: string | null = null;
-    for (let n = 0; n < 81 && found === null; n++) {
-      const q = sqOfIndex(n);
-      if (pieceAt(s, q)?.side !== s.sideToMove) continue;
-      const dests = moveDestinations(s, q);
-      if (dests.length > 0) found = `${usiSq(q)}${usiSq(dests[0])}`;
-    }
-    if (found === null) break;
-    pv.push(found);
-    s = applyMove(s, found);
-  }
-  return pv;
+const HAND_KINDS: HandPieceKind[] = ['P', 'L', 'N', 'S', 'G', 'B', 'R'];
+const mix = (...xs: number[]) => xs.reduce((a, x) => (a * 31 + x + 7) % 1000003, 17);
+const sqIndex = (q: SquareRef) => q.row * 9 + q.col;
+const toyPush = (s: Toy, p: number): Toy => ({ steps: [...s.steps.slice(0, s.cursor + 1), p], cursor: s.cursor + 1, sel: null, choice: null });
+const toyAt = (s: Toy) => s.steps[s.cursor];
+const toyMove = (s: Toy, to: number): Toy => {
+  const sel = s.sel!;
+  const next = toyPush(s, mix(toyAt(s), sel, to));
+  return (sel + to) % 4 === 0 ? { ...next, choice: { steps: s.steps, cursor: s.cursor } } : next;
 };
+const toyNav = (s: Toy, cursor: number): Toy => (cursor === s.cursor && s.sel === null ? s : { ...s, cursor, sel: null });
+
+const TOY: shell.BoardRules<Toy> = {
+  tapSquare: (s, q) => {
+    const n = sqIndex(q);
+    if (s.sel === null) return n % 3 === 0 ? s : { ...s, sel: n };
+    if (s.sel === n) return { ...s, sel: null };
+    return toyMove(s, n);
+  },
+  tapHand: (s, side, kind) => {
+    if (kind === undefined) return s.sel !== null && s.sel < 100 ? toyPush(s, mix(toyAt(s), s.sel, side === 'sente' ? 1 : 2)) : s;
+    const h = 100 + HAND_KINDS.indexOf(kind) + (side === 'gote' ? 10 : 0);
+    return { ...s, sel: s.sel === h ? null : h };
+  },
+  canPutOnHand: (s) => s.sel !== null && s.sel < 100 && s.sel % 5 !== 0,
+  choosing: (s) => s.choice !== null,
+  choosePromotion: (s, promote) => {
+    if (s.choice === null) return s;
+    const steps = promote ? [...s.steps.slice(0, -1), toyAt(s) + 1000003] : s.steps;
+    return { ...s, steps, choice: null };
+  },
+  cancelPromotion: (s) => (s.choice === null ? s : { steps: s.choice.steps, cursor: s.choice.cursor, sel: null, choice: null }),
+  clearSelection: (s) => (s.sel === null ? s : { ...s, sel: null }),
+  commitReplay: (s, pv, depth) => {
+    let t = s;
+    for (const m of pv.slice(0, Math.max(0, depth))) t = toyPush(t, mix(toyAt(t), m.length, m.charCodeAt(0)));
+    return t;
+  },
+  position: toyAt,
+  cursor: (s) => s.cursor,
+  lastMove: (s) => (s.cursor === 0 ? null : `m${toyAt(s)}`),
+  studying: (s) => s.steps.length > 1,
+  canUndo: (s) => s.cursor > 0,
+  canRedo: (s) => s.cursor < s.steps.length - 1,
+  undo: (s) => toyNav(s, Math.max(0, s.cursor - 1)),
+  redo: (s) => toyNav(s, Math.min(s.steps.length - 1, s.cursor + 1)),
+  undoAll: (s) => toyNav(s, 0),
+  redoAll: (s) => toyNav(s, s.steps.length - 1),
+  reset: (s) => (s.steps.length === 1 && s.sel === null ? s : { steps: [s.steps[0]], cursor: 0, sel: null, choice: null }),
+  toggleTurn: (s) => toyPush(s, mix(toyAt(s), 99)),
+  togglePromotion: (s) => (s.cursor === 0 ? s : { ...s, steps: [...s.steps.slice(0, -1), toyAt(s) + 1000003], sel: null }),
+};
+
+const toyStart = (start: number): Toy => ({ steps: [start], cursor: 0, sel: null, choice: null });
+
+/** 評価の読み筋の代わり（テストの道具）。局面から決まる 3 手 */
+const pvOf = (position: number): string[] => [`a${position % 7}`, `bb${position % 5}`, `ccc${position % 3}`];
 
 /** 持ち主の手送りで動けるか（テストの道具）。ボタンの ≫ だけ動けない、として、`via` が渡っていることを見分ける */
 const baseCan = (action: NavAction, via: NavVia) => !(action === 'last' && via === 'button');
@@ -83,8 +120,8 @@ const baseCan = (action: NavAction, via: NavVia) => !(action === 'last' && via =
 
 type Op =
   | { k: 'tap'; n: number }
-  | { k: 'hand'; who: 'mover' | 'other'; piece: number }
-  | { k: 'tray'; who: 'mover' | 'other' }
+  | { k: 'hand'; side: number; piece: number }
+  | { k: 'tray'; side: number }
   | { k: 'choose'; promote: boolean }
   | { k: 'cancel' }
   | { k: 'nav'; input: NavInput; via: NavVia }
@@ -101,12 +138,9 @@ interface History {
 }
 
 const opArb: fc.Arbitrary<Op> = fc.oneof(
-  { weight: 12, arbitrary: fc.record({ k: fc.constant('tap' as const), n: fc.nat(1000) }) },
-  {
-    weight: 2,
-    arbitrary: fc.record({ k: fc.constant('hand' as const), who: fc.constantFrom<'mover' | 'other'>('mover', 'other'), piece: fc.nat(6) }),
-  },
-  { weight: 1, arbitrary: fc.record({ k: fc.constant('tray' as const), who: fc.constantFrom<'mover' | 'other'>('mover', 'other') }) },
+  { weight: 12, arbitrary: fc.record({ k: fc.constant('tap' as const), n: fc.nat(80) }) },
+  { weight: 2, arbitrary: fc.record({ k: fc.constant('hand' as const), side: fc.nat(1), piece: fc.nat(6) }) },
+  { weight: 1, arbitrary: fc.record({ k: fc.constant('tray' as const), side: fc.nat(1) }) },
   { weight: 2, arbitrary: fc.record({ k: fc.constant('choose' as const), promote: fc.boolean() }) },
   {
     weight: 4,
@@ -127,64 +161,35 @@ const opArb: fc.Arbitrary<Op> = fc.oneof(
 );
 
 const historyArb: fc.Arbitrary<History> = fc.record({
-  start: fc.nat(START_SFENS.length - 1),
+  start: fc.nat(9),
   policy: fc.constantFrom<PolicyName>('study', 'solve'),
   ops: fc.array(opArb, { maxLength: 25 }),
 });
 
 // --- 計画（画面が描くものだけを叩く） ---
 //
-// - 盤: 選択が無ければ駒のあるマス（解く前は手番側の駒）、選択があれば 3 回に 2 回は塗られた行き先、それ以外は任意のマス
-// - 駒台: 持っている駒だけ（解く前は手番側だけ）。持っていなければ盤を叩く
 // - 受け皿・「戻る」・手番・成りの切り替え・評価・再生は検討盤だけ（解く前には無い）。無い画面では ◀（キー）に読み替える
 // - 再生は評価が済んでいるときだけ始められ、選択待ちの間は評価が済んでいない（`StudyBoard`）
-//
-// 計画は「どの操作か」だけを決め、マスの具体は実行の時点の局面で決める（モデルと driver が同じ `pick` を使う）
 
 type Plan = History;
 const resolve = (h: History): Plan => h;
 
-const policyOf = (p: PolicyName) => (p === 'study' ? shell.STUDY_POLICY : shell.SOLVE_POLICY);
-
-/** その時点の局面で、叩くマスを決める（テストの道具。モデルと driver が同じものを使う） */
-const pickSquare = (shown: study.StudySession, n: number, policy: PolicyName): SquareRef => {
-  // 900 以上はマスを名指しする（作った履歴が使う。n - 900 = row * 9 + col）
-  if (n >= 900) return sqOfIndex(Math.min(80, n - 900));
-  const state = study.currentState(shown);
-  const sel = shown.selection;
-  if (sel !== null) {
-    const dests = study.selectionDestinations(shown) ?? [];
-    if (dests.length > 0 && n % 3 !== 0) return dests[n % dests.length];
-    return sqOfIndex(n);
-  }
-  const pieces: SquareRef[] = [];
-  for (let i = 0; i < 81; i++) {
-    const p = pieceAt(state, sqOfIndex(i));
-    if (p && (policy === 'study' || p.side === state.sideToMove)) pieces.push(sqOfIndex(i));
-  }
-  return pieces.length > 0 ? pieces[n % pieces.length] : sqOfIndex(n);
-};
+const SIDES: Side[] = ['sente', 'gote'];
+const sqOf = (n: number): SquareRef => ({ row: Math.floor(n / 9) % 9, col: n % 9 });
 
 type Event = shell.ShellEvent | { k: 'base'; discard: boolean } | { k: 'none' };
 
-/** 操作を殻への入力にする（画面に無い操作は読み替える） */
-const eventOf = (shown: study.StudySession, choosing: boolean, op: Op, policy: PolicyName): Event => {
-  const state = study.currentState(shown);
+/** 操作を殻への入力にする（画面に無い操作は読み替える）。model と driver が同じものを使う */
+const eventOf = (choosing: boolean, op: Op, policy: PolicyName): Event => {
   const studyOnly = op.k === 'tray' || op.k === 'reset' || op.k === 'toggleTurn' || op.k === 'togglePromotion' || op.k === 'evaluate' || op.k === 'replay';
   if (policy === 'solve' && studyOnly) return { k: 'nav', input: 'back', via: 'key' };
   switch (op.k) {
     case 'tap':
-      return { k: 'square', square: pickSquare(shown, op.n, policy) };
-    case 'hand': {
-      const side: Side = op.who === 'mover' || policy === 'solve' ? state.sideToMove : state.sideToMove === 'sente' ? 'gote' : 'sente';
-      const owned = HAND_KINDS.filter((k) => handCount(state, side, k) > 0);
-      if (owned.length === 0) return { k: 'square', square: pickSquare(shown, op.piece, policy) };
-      return { k: 'hand', side, kind: owned[op.piece % owned.length] as HandPieceKind };
-    }
-    case 'tray': {
-      const side: Side = op.who === 'mover' ? state.sideToMove : state.sideToMove === 'sente' ? 'gote' : 'sente';
-      return { k: 'tray', side };
-    }
+      return { k: 'square', square: sqOf(op.n) };
+    case 'hand':
+      return { k: 'hand', side: SIDES[op.side], kind: HAND_KINDS[op.piece] };
+    case 'tray':
+      return { k: 'tray', side: SIDES[op.side] };
     case 'choose':
       return { k: 'choose', promote: op.promote };
     case 'cancel':
@@ -202,40 +207,29 @@ const eventOf = (shown: study.StudySession, choosing: boolean, op: Op, policy: P
 };
 
 // --- model ---
+//
+// 殻の組み立てを自分の言葉で持つ（盤の規則はテスト用の盤 `TOY` を直に呼ぶ）。手送りの表は boardNav の law を
+// この方針の言葉で書き直したもの（`mNav`）。
 
 interface M {
-  session: study.StudySession;
+  session: Toy;
   replay: { candidate: number; depth: number } | null;
-  /** 持ち主の鍵（起点の位置と、捨てさせた回数） */
-  baseNo: number;
-  discardNo: number;
-  /** 検討盤を作った時点の鍵 */
-  seenBase: number;
-  seenDiscard: number;
 }
 
 type Effect =
   | { k: 'base'; action: NavAction; via: NavVia }
   | { k: 'positionChanged' }
-  | { k: 'evaluate'; sfen: string }
-  | { k: 'submit'; move: string };
+  | { k: 'evaluate'; position: number }
+  | { k: 'submit'; move: string }
+  | { k: 'unknown' };
 
-const sfenOf = (s: study.StudySession) => positionSfen(study.currentState(s));
-const stepsOf = (s: study.StudySession) => s.steps.map((x) => positionSfen(x.state));
-const sameSession = (a: study.StudySession, b: study.StudySession) =>
-  JSON.stringify([stepsOf(a), a.steps.map((x) => x.move), a.cursor, a.selection, study.isChoosingPromotion(a)]) ===
-  JSON.stringify([stepsOf(b), b.steps.map((x) => x.move), b.cursor, b.selection, study.isChoosingPromotion(b)]);
-
-const mShown = (m: M) =>
-  m.replay === null ? m.session : study.commitReplay(m.session, pvOf(study.currentState(m.session)), m.replay.depth);
+const sameToy = (a: Toy, b: Toy) => JSON.stringify(a) === JSON.stringify(b);
+const mShown = (m: M) => (m.replay === null ? m.session : TOY.commitReplay(m.session, pvOf(toyAt(m.session)), m.replay.depth));
 const mStudying = (m: M, policy: PolicyName) => policy === 'study' && m.session.steps.length > 1;
 
 interface View {
-  sfens: string[];
-  cursor: number;
-  shown: string;
-  sel: unknown;
-  choosing: boolean;
+  session: Toy;
+  shown: Toy;
   replay: { candidate: number; depth: number } | null;
   studying: boolean;
   canNav: Record<NavAction, boolean>;
@@ -243,12 +237,14 @@ interface View {
   effects: Effect[];
 }
 
+const NAV: NavAction[] = ['back', 'forward', 'first', 'last'];
+
 /**
- * 手送りの表（モデル側。boardNav.oracle の law と同じ表を、この方針の言葉で）:
+ * 手送りの表（boardNav.oracle の law と同じ表を、この方針の言葉で）:
  * 選択待ち → 取り消し / Escape → 何もしない / 再生中 → 何もしない / 検討中 → undo / redo / それ以外 → 持ち主
  */
 const mNav = (m: M, input: NavInput, via: NavVia, policy: PolicyName): 'cancel' | 'undo' | 'redo' | 'undoAll' | 'redoAll' | 'base' | null => {
-  if (study.isChoosingPromotion(m.session)) return 'cancel';
+  if (m.session.choice !== null) return 'cancel';
   if (input === 'escape') return null;
   if (m.replay !== null) return null;
   if (mStudying(m, policy)) {
@@ -264,72 +260,62 @@ const mNav = (m: M, input: NavInput, via: NavVia, policy: PolicyName): 'cancel' 
 const viewOf = (m: M, policy: PolicyName, effects: Effect[]): View => {
   const shown = mShown(m);
   return {
-    sfens: stepsOf(m.session),
-    cursor: m.session.cursor,
-    shown: sfenOf(shown),
-    sel: m.session.selection,
-    choosing: study.isChoosingPromotion(m.session),
+    session: m.session,
+    shown,
     replay: m.replay,
     studying: mStudying(m, policy),
     canNav: Object.fromEntries(NAV.map((a) => [a, mNav(m, a, 'button', policy) !== null])) as Record<NavAction, boolean>,
-    tray: study.canPutSelectionOnHand(shown),
+    tray: TOY.canPutOnHand(shown),
     effects,
   };
 };
 
-const startSession = (plan: Plan) =>
-  study.createStudySession(parseSfen(START_SFENS[plan.start])!, plan.policy === 'study' ? 'free' : 'rules');
-
-const stepModel = (m: M, ev: Event, policy: PolicyName, tags: Set<string>): { m: M; effects: Effect[] } => {
+const stepModel = (m: M, ev: Event, policy: PolicyName, start: number, tags: Set<string>): { m: M; effects: Effect[] } => {
   const shown = mShown(m);
-  const choosing = study.isChoosingPromotion(m.session);
+  const choosing = m.session.choice !== null;
   const none = { m, effects: [] as Effect[] };
   /** 盤を触った結果を手順にする。何も起きなければ再生も確定しない。局面が変わったら評価を古い扱いに */
-  const commit = (next: study.StudySession, extra: Effect[] = []) => {
-    if (sameSession(next, shown)) return none;
-    if (m.replay !== null && next !== shown) tags.add('replay-committed');
-    const effects: Effect[] = sfenOf(next) !== sfenOf(m.session) || next.cursor !== m.session.cursor ? [{ k: 'positionChanged' }] : [];
-    return { m: { ...m, session: next, replay: null }, effects: [...effects, ...extra] };
+  const commit = (next: Toy, extra: Effect[] = []) => {
+    if (sameToy(next, shown)) return none;
+    if (m.replay !== null && m.replay.depth > 0) tags.add('replay-committed');
+    const effects: Effect[] = toyAt(next) !== toyAt(m.session) ? [{ k: 'positionChanged' }] : [];
+    return { m: { session: next, replay: null }, effects: [...effects, ...extra] };
   };
   const cancel = () => {
     tags.add('choice-redirected');
-    return commit(study.cancelPromotion(m.session));
+    return commit(TOY.cancelPromotion(m.session));
   };
   /** 指し終えたら判定を依頼する（解く前だけ） */
-  const played = (next: study.StudySession, chosen: boolean) => {
-    const done = (chosen || next.cursor > shown.cursor) && !study.isChoosingPromotion(next);
-    if (policy === 'solve' && done && next.cursor >= 1) {
+  const played = (next: Toy, chosen: boolean) => {
+    if (policy === 'solve' && (chosen || next.cursor > shown.cursor) && next.choice === null) {
       tags.add('submitted');
-      return commit(next, [{ k: 'submit', move: study.lastMove(next)! }]);
+      return commit(next, [{ k: 'submit', move: `m${toyAt(next)}` }]);
     }
     return commit(next);
   };
 
   if (ev.k === 'none') return none;
   if (ev.k === 'base') {
-    const next = { ...m, baseNo: ev.discard ? m.baseNo : m.baseNo + 1, discardNo: ev.discard ? m.discardNo + 1 : m.discardNo };
     const studying = mStudying(m, policy);
     if (ev.discard || !studying) {
       if (studying) tags.add('discarded-while-studying');
-      // 作り直す起点はいつも最初の局面（持ち主の局面の代わり）
-      const fresh = study.createStudySession(m.session.steps[0].state, m.session.mode);
-      return { m: { ...next, session: fresh, replay: null, seenBase: next.baseNo, seenDiscard: next.discardNo }, effects: [] };
+      return { m: { session: toyStart(start), replay: null }, effects: [] };
     }
     tags.add('kept-across-base');
-    return { m: next, effects: [] };
+    return none;
   }
   if (choosing && ev.k !== 'choose' && ev.k !== 'reset' && ev.k !== 'cancelChoice' && ev.k !== 'nav') return cancel();
   switch (ev.k) {
     case 'square':
-      return played(study.resolvePromotion(shown, study.tapSquare(shown, ev.square)), false);
+      return played(TOY.tapSquare(shown, ev.square), false);
     case 'hand':
-      return commit(study.tapHand(shown, ev.side, ev.kind));
+      return commit(TOY.tapHand(shown, ev.side, ev.kind));
     case 'tray':
-      return study.canPutSelectionOnHand(shown) ? commit(study.tapHand(shown, ev.side)) : none;
+      return TOY.canPutOnHand(shown) ? commit(TOY.tapHand(shown, ev.side)) : none;
     case 'choose':
       if (!choosing) return none;
       tags.add('choice-made');
-      return played(study.choosePromotion(m.session, ev.promote), true);
+      return played(TOY.choosePromotion(m.session, ev.promote), true);
     case 'cancelChoice':
       return choosing ? cancel() : none;
     case 'nav': {
@@ -341,25 +327,24 @@ const stepModel = (m: M, ev: Event, policy: PolicyName, tags: Set<string>): { m:
       if (r === 'cancel') return cancel();
       if (r === 'base') return { m, effects: [{ k: 'base', action: ev.input as NavAction, via: ev.via }] };
       tags.add('undo-redo');
-      const op = { undo: study.undo, redo: study.redo, undoAll: study.undoAll, redoAll: study.redoAll }[r];
-      return commit(op(m.session));
+      return commit(TOY[r](m.session));
     }
     case 'reset':
       if (m.replay !== null) tags.add('reset-while-replaying');
-      return commit(study.resetStudy(m.session));
+      return commit(TOY.reset(m.session));
     case 'toggleTurn':
-      return commit(study.toggleTurn(shown));
+      return commit(TOY.toggleTurn(shown));
     case 'togglePromotion':
-      return commit(study.togglePromotion(shown));
+      return commit(TOY.togglePromotion(shown));
     case 'replay':
-      if (ev.replay !== null && m.session.selection !== null) tags.add('replay-cleared-selection');
+      if (ev.replay !== null && m.session.sel !== null) tags.add('replay-cleared-selection');
       return {
-        m: { ...m, session: ev.replay !== null ? study.clearSelection(m.session) : m.session, replay: ev.replay },
+        m: { session: ev.replay !== null ? TOY.clearSelection(m.session) : m.session, replay: ev.replay },
         effects: [],
       };
     case 'evaluate':
       if (m.replay !== null) tags.add('evaluate-while-replaying');
-      return { m: { ...m, session: shown, replay: null }, effects: [{ k: 'evaluate', sfen: sfenOf(shown) }] };
+      return { m: { session: shown, replay: null }, effects: [{ k: 'evaluate', position: toyAt(shown) }] };
   }
 };
 
@@ -368,12 +353,12 @@ interface Expected {
 }
 
 const model = (plan: Plan): Expected => {
-  let m: M = { session: startSession(plan), replay: null, baseNo: 0, discardNo: 0, seenBase: 0, seenDiscard: 0 };
+  let m: M = { session: toyStart(plan.start), replay: null };
   const after: Expected['after'] = [];
   for (const op of plan.ops) {
     const tags = new Set<string>();
-    const ev = eventOf(mShown(m), study.isChoosingPromotion(m.session), op, plan.policy);
-    const step = stepModel(m, ev, plan.policy, tags);
+    const ev = eventOf(m.session.choice !== null, op, plan.policy);
+    const step = stepModel(m, ev, plan.policy, plan.start, tags);
     m = step.m;
     after.push({ view: viewOf(m, plan.policy, step.effects), tags: [...tags] });
   }
@@ -383,36 +368,39 @@ const model = (plan: Plan): Expected => {
 // --- driver ---
 //
 // 画面（`StudyBoard`・出題の解く前）と同じ組み立て: 描画のたびに `shellAfterBase`、操作は `stepShell`、
-// 盤に出すのは `shownOf`、ボタンの可否は `shellCanNav`、受け皿は `shellTrayShown`。
+// 盤に出すのは `shownOf`、ボタンの可否は `shellCanNav`、受け皿は `shellTrayShown`。規則だけテスト用の盤に替える。
 
-const effectOf = (e: shell.ShellEffect): Effect => {
+const STUDY: shell.ShellPolicy<Toy> = { onMove: 'study', rules: TOY };
+const SOLVE: shell.ShellPolicy<Toy> = { onMove: 'submit', rules: TOY };
+
+const effectOf = (e: shell.ShellEffect<Toy>): Effect => {
   switch (e.k) {
     case 'base':
       return { k: 'base', action: e.action, via: e.via };
     case 'positionChanged':
       return { k: 'positionChanged' };
     case 'evaluate':
-      return { k: 'evaluate', sfen: sfenOf(e.session) };
+      return { k: 'evaluate', position: toyAt(e.session) };
     case 'submit':
       return { k: 'submit', move: e.move };
+    default:
+      return { k: 'unknown' };
   }
 };
 
 const driver = (plan: Plan, observe: (checkpoint: string, value: unknown) => void) => {
   try {
-    const policy = policyOf(plan.policy);
-    const start = startSession(plan);
+    const policy = plan.policy === 'study' ? STUDY : SOLVE;
     let baseNo = 0;
     let discardNo = 0;
     const keys = () => ({ baseKey: String(baseNo), discardKey: String(discardNo) });
-    let s = shell.createShell(start, keys());
-    const ctxOf = (x: shell.ShellState): shell.ShellContext => ({
-      replayPv: x.replay !== null ? pvOf(study.currentState(x.session)) : [],
+    let s = shell.createShell(toyStart(plan.start), keys());
+    const ctxOf = (x: shell.ShellState<Toy>): shell.ShellContext => ({
+      replayPv: x.replay !== null ? pvOf(toyAt(x.session)) : [],
       baseCan,
     });
     plan.ops.forEach((op, i) => {
-      const shown = shell.shownOf(s, ctxOf(s));
-      const ev = eventOf(shown, study.isChoosingPromotion(s.session), op, plan.policy);
+      const ev = eventOf(s.session.choice !== null, op, plan.policy);
       let effects: Effect[] = [];
       if (ev.k === 'base') {
         if (ev.discard) discardNo += 1;
@@ -423,21 +411,16 @@ const driver = (plan: Plan, observe: (checkpoint: string, value: unknown) => voi
         effects = step.effects.map(effectOf);
       }
       // 描画: 持ち主の局面が変わっていれば作り直す（起点はいつも同じ局面から）
-      const origin = s.session.steps[0].state;
-      const mode = s.session.mode;
-      const rebuilt = shell.shellAfterBase(s, keys(), policy, () => study.createStudySession(origin, mode));
+      const rebuilt = shell.shellAfterBase(s, keys(), policy, () => toyStart(plan.start));
       if (rebuilt !== null) s = rebuilt;
       const ctx = ctxOf(s);
       observe(`op ${i}`, {
-        sfens: stepsOf(s.session),
-        cursor: s.session.cursor,
-        shown: sfenOf(shell.shownOf(s, ctx)),
-        sel: s.session.selection,
-        choosing: study.isChoosingPromotion(s.session),
+        session: s.session,
+        shown: shell.shownOf(s, policy, ctx),
         replay: s.replay,
         studying: shell.shellStudying(s, policy),
         canNav: Object.fromEntries(NAV.map((a) => [a, shell.shellCanNav(s, policy, ctx, a)])) as Record<NavAction, boolean>,
-        tray: shell.shellTrayShown(s, ctx),
+        tray: shell.shellTrayShown(s, policy, ctx),
         effects,
       } satisfies View);
     });
@@ -454,25 +437,27 @@ const LAW_EFFECTS = 'the shell asks the screen for exactly what changed';
 const LAW_POLICY = 'each screen keeps its own history and submit rules';
 
 const compare =
-  (law: string, pickOf: (v: View, tags: string[]) => unknown, when: (plan: Plan) => boolean = () => true) =>
+  (law: string, pickOf: (v: View) => unknown) =>
   (plan: Plan, observations: ReadonlyArray<Observation>, expected: Expected): Verdict => {
     const thrown = differs('error', law, observations.find((o) => o.checkpoint === 'error')?.value ?? null, null, 'production threw');
     if (thrown) return thrown;
-    if (!when(plan)) return pass;
     for (const [i, e] of expected.after.entries()) {
       const o = observations.find((x) => x.checkpoint === `op ${i}`)?.value as View | undefined;
-      const v = differs(`op ${i}`, law, o === undefined ? undefined : pickOf(o, e.tags), pickOf(e.view, e.tags), `after ${JSON.stringify(plan.ops[i])}`);
+      const v = differs(`op ${i}`, law, o === undefined ? undefined : pickOf(o), pickOf(e.view), `after ${JSON.stringify(plan.ops[i])}`);
       if (v) return v;
     }
     return pass;
   };
 
-const checkChoice = compare(LAW_CHOICE, (v, tags) =>
-  tags.includes('choice-redirected') ? { sfens: v.sfens, cursor: v.cursor, choosing: v.choosing, effects: v.effects } : { choosing: v.choosing, canNav: v.canNav },
-);
-const checkReplay = compare(LAW_REPLAY, (v) => ({ sfens: v.sfens, cursor: v.cursor, shown: v.shown, replay: v.replay, sel: v.sel, tray: v.tray }));
+const checkChoice = compare(LAW_CHOICE, (v) => ({ session: v.session, canNav: v.canNav }));
+const checkReplay = compare(LAW_REPLAY, (v) => ({ session: v.session, shown: v.shown, replay: v.replay, tray: v.tray }));
 const checkEffects = compare(LAW_EFFECTS, (v) => v.effects);
-const checkPolicy = compare(LAW_POLICY, (v) => ({ studying: v.studying, canNav: v.canNav, sfens: v.sfens, submits: v.effects.filter((e) => e.k === 'submit') }));
+const checkPolicy = compare(LAW_POLICY, (v) => ({
+  studying: v.studying,
+  canNav: v.canNav,
+  steps: v.session.steps,
+  submits: v.effects.filter((e) => e.k === 'submit'),
+}));
 
 // --- reach ---
 
@@ -494,17 +479,18 @@ const reached = (_plan: Plan, _trace: ReadonlyArray<Observation>, expected: Expe
   new Set(expected.after.flatMap((a) => a.tags));
 
 // --- 作った履歴 ---
+//
+// テスト用の盤では、1 を選んで 3 を叩くと選択待ち（1 + 3 が 4 の倍数）、1 を選んで 2 を叩くと普通の手。
 
-/** `usi` のマスを名指しで叩く */
-const tap = (usi: string): Op => ({ k: 'tap', n: 900 + (usi.charCodeAt(1) - 97) * 9 + (9 - Number(usi[0])) });
+const tap = (n: number): Op => ({ k: 'tap', n });
 const navKey = (input: NavInput): Op => ({ k: 'nav', input, via: 'key' });
 const navButton = (input: NavInput): Op => ({ k: 'nav', input, via: 'button' });
 
 const constructed: Array<{ name: string; enters: string[]; build: (h: History) => History }> = [
   {
-    name: 'solve: the silver promotes after a choice, and the answer is submitted',
+    name: 'solve: a pending choice is made, and the answer is submitted',
     enters: ['choice-made', 'submitted'],
-    build: () => ({ start: 2, policy: 'solve', ops: [tap('5d'), tap('5c'), { k: 'choose', promote: true }] }),
+    build: () => ({ start: 2, policy: 'solve', ops: [tap(1), tap(3), { k: 'choose', promote: true }, tap(1), tap(2)] }),
   },
   {
     name: 'study: a pending promotion is cancelled by a hand tap and by an arrow',
@@ -512,17 +498,7 @@ const constructed: Array<{ name: string; enters: string[]; build: (h: History) =
     build: () => ({
       start: 2,
       policy: 'study',
-      ops: [
-        tap('5d'),
-        tap('5c'),
-        { k: 'hand', who: 'mover', piece: 0 },
-        tap('5d'),
-        tap('5c'),
-        navButton('back'),
-        tap('5d'),
-        tap('5c'),
-        { k: 'cancel' },
-      ],
+      ops: [tap(1), tap(3), { k: 'hand', side: 0, piece: 0 }, tap(1), tap(3), navButton('back'), tap(1), tap(3), { k: 'cancel' }],
     }),
   },
   {
@@ -532,13 +508,13 @@ const constructed: Array<{ name: string; enters: string[]; build: (h: History) =
       start: 0,
       policy: 'study',
       ops: [
-        tap('7g'),
+        tap(1),
         { k: 'replay', depth: 2 },
         navKey('back'),
         { k: 'toggleTurn' },
         { k: 'replay', depth: 1 },
         { k: 'reset' },
-        tap('2g'),
+        tap(4),
         { k: 'replay', depth: 3 },
         { k: 'evaluate' },
       ],
@@ -550,7 +526,7 @@ const constructed: Array<{ name: string; enters: string[]; build: (h: History) =
     build: () => ({
       start: 0,
       policy: 'study',
-      ops: [tap('7g'), tap('7f'), navButton('back'), navKey('forward'), { k: 'base', discard: false }, { k: 'base', discard: true }],
+      ops: [tap(1), tap(2), navButton('back'), navKey('forward'), { k: 'base', discard: false }, { k: 'base', discard: true }],
     }),
   },
 ];
@@ -566,7 +542,6 @@ const histories = {
 const corruptOp =
   (i: number, change: (v: View) => View) => (trace: ReadonlyArray<Observation>) =>
     trace.map((o) => (o.checkpoint === `op ${i}` ? { ...o, value: change(o.value as View) } : o));
-
 
 oracleProperty({
   id: 'shell-choice-redirect',
@@ -584,7 +559,7 @@ oracleProperty({
     statement:
       'どの方針・どの操作列でも、成 / 不成の選択待ちの間は、選ぶ・取り消す・「戻る」以外のどの操作も（盤・駒台・手送り・手番・成りの切り替え・評価）その手の取り消しになり、指す前の手順に戻る。選択待ちの間は ◀ ▶ ≪ ≫ がどれも押せる。',
     authority: 'prd/12 §3.2（成 / 不成の選択・2026-10-30）、prd/13 §7.1。Decision by Daiius (GitHub Daiius), 2026-12-10: 出題の選択待ちも同じ振り替え',
-    limits: '取り消しの中身（手順がどう戻るか）は study.oracle が見る。',
+    limits: '盤の規則はテスト用の盤で代える（取り消しの中身は study.oracle が見る）。',
   },
   histories,
   resolve,
@@ -597,7 +572,7 @@ oracleProperty({
       name: 'the arrow undoes instead of cancelling',
       law: LAW_CHOICE,
       history: { constructed: 'study: a pending promotion is cancelled by a hand tap and by an arrow' },
-      corrupt: corruptOp(5, (v) => ({ ...v, choosing: true })),
+      corrupt: corruptOp(5, (v) => ({ ...v, session: { ...v.session, cursor: v.session.cursor - 1 } })),
     },
   ],
 });
@@ -617,8 +592,8 @@ oracleProperty({
   law: {
     statement:
       '検討盤のどの操作列でも、読み筋の再生中は盤に再生位置までを積んだ局面を出し、盤・駒台・手番・成りを触ると再生位置までを手順に積んでから操作が乗る（何も起きない操作では積まない）。「評価する」は積んでから評価し、「戻る」は積まずに捨てる。再生を始めたら選択を解く。',
-    authority: 'prd/12 §3.2（咎め筋の再生・決定 2026-09-01）、`StudyBoard` の `edit` / `changeReplay` の JSDoc',
-    limits: '読み筋はテストの道具（手番側の最初に動ける駒を動かす 3 手）で代える。評価の要求の中身は見ない。',
+    authority: 'prd/12 §3.2（咎め筋の再生・決定 2026-09-01）、`lib/boardShell.ts` の `edit` / `shownOf` の JSDoc',
+    limits: '読み筋はテストの道具（局面から決まる 3 手）で代える。評価の要求の中身は見ない。',
   },
   histories,
   resolve,
@@ -631,7 +606,7 @@ oracleProperty({
       name: 'reset commits the replayed line',
       law: LAW_REPLAY,
       history: { constructed: 'study: a replayed line is blocked for arrows, committed by a touch, reset and evaluated' },
-      corrupt: corruptOp(5, (v) => ({ ...v, sfens: [...v.sfens, v.shown] })),
+      corrupt: corruptOp(5, (v) => ({ ...v, session: v.shown, shown: { ...v.shown, steps: [...v.shown.steps, 1] } })),
     },
   ],
 });
@@ -700,7 +675,7 @@ oracleProperty({
     {
       name: 'the solved move is not submitted',
       law: LAW_POLICY,
-      history: { constructed: 'solve: the silver promotes after a choice, and the answer is submitted' },
+      history: { constructed: 'solve: a pending choice is made, and the answer is submitted' },
       corrupt: corruptOp(2, (v) => ({ ...v, effects: v.effects.filter((e) => e.k !== 'submit') })),
     },
   ],

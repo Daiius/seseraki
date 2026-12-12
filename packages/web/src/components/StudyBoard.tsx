@@ -241,7 +241,7 @@ export function StudyBoard({
       : [];
   const ctx: ShellContext = { replayPv, baseCan: (action, via) => baseNav?.can(action, via) ?? false };
   /** 盤に出すセッション（読み筋の再生中は確定前の見せ方。`shownOf`） */
-  const shown = shownOf(shell, ctx);
+  const shown = shownOf(shell, STUDY_POLICY, ctx);
   const studying = shellStudying(shell, STUDY_POLICY);
   const replaying = replay !== null;
   const choosing = isChoosingPromotion(session);
@@ -318,7 +318,7 @@ export function StudyBoard({
    * 🔴 **玉を選んでいるときは出さない**（`canPutSelectionOnHand`。レビュー指摘 `OCL-3528F9AD`）
    */
   const trayClick = (side: Side) =>
-    shellTrayShown(shell, ctx) ? () => dispatch({ k: 'tray', side }) : undefined;
+    shellTrayShown(shell, STUDY_POLICY, ctx) ? () => dispatch({ k: 'tray', side }) : undefined;
 
   /*
     盤 + 情報行 / コントローラー行（`children`）+ 操作パネル。**この 3 つで 1 グループ**で、

@@ -24,6 +24,7 @@ import {
   isChoosingPromotion,
   isLastMovePromoted,
   isStudying,
+  shouldRecreateStudy,
   lastMove,
   lastMoveGradeTarget,
   positionEvalTarget,
@@ -171,9 +172,13 @@ describe('駒を取る / 成る', () => {
    * **直前の手の採点からは外す**（最善との比較が嘘になる）。
    */
   describe('打った駒の成り', () => {
-    /** ▲８八角×２二 で角を持ち駒にし、その角を５五へ打った状態 */
+    /** 角を持ち駒にし、その角を５五へ打った状態 */
+    // 角を交換して先手番にし、持ち駒の角を打つ（採点の対象になる、手番側のルールどおりの手）
     const dropped = () =>
-      tapSquare(tapHand(applyStudyMoves(initial, ['8h2b']), 'sente', 'B'), sq('5e'));
+      tapSquare(
+        tapHand(applyStudyMoves(initial, ['7g7f', '3c3d', '8h2b+', '3a2b']), 'sente', 'B'),
+        sq('5e'),
+      );
 
     it('駒打ちの直後も成らせられ、もう一度押せば戻る', () => {
       const s = dropped();
@@ -228,7 +233,7 @@ describe('駒を取る / 成る', () => {
 
   /** 🔴 回帰: 盤上の手の成り / 不成は従来どおり（採点の対象からも外れない） */
   it('盤上の手を成らせても採点の対象のまま', () => {
-    const promoted = togglePromotion(applyStudyMoves(initial, ['8h2b']));
+    const promoted = togglePromotion(applyStudyMoves(initial, ['7g7f', '3c3d', '8h2b']));
     expect(lastMove(promoted)).toBe('8h2b+');
     expect(isLastMovePromoted(promoted)).toBe(true);
     expect(lastMoveGradeTarget(promoted)?.move).toBe('8h2b+');
@@ -319,14 +324,14 @@ describe('駒台での受け渡し', () => {
     let s = tapSquare(createStudySession(initial), sq('7g'));
     s = tapHand(s, 'sente'); // 受け皿へ移す
     s = tapHand(s, 'sente', 'P'); // その歩を選ぶ
-    s = tapSquare(s, sq('5e'));
-    expect(lastMove(s)).toBe('P*5e');
-    expect(pieceAt(currentState(s), sq('5e'))).toEqual({ kind: 'P', side: 'sente' });
+    s = tapSquare(s, sq('7e')); // 7 筋は歩が無いので二歩にならない
+    expect(lastMove(s)).toBe('P*7e');
+    expect(pieceAt(currentState(s), sq('7e'))).toEqual({ kind: 'P', side: 'sente' });
     expect(handCount(currentState(s), 'sente', 'P')).toBe(0);
     // 手番側の駒を打ったので手番が進む（盤上の駒を動かしたときと同じ規則）
     expect(currentState(s).sideToMove).toBe('gote');
     // 打った手はそのまま採点の対象になる
-    expect(lastMoveGradeTarget(s)?.move).toBe('P*5e');
+    expect(lastMoveGradeTarget(s)?.move).toBe('P*7e');
   });
 
   it('相手側の持ち駒を打っても手番は進まない（指し手ではなく編集）', () => {
@@ -863,5 +868,66 @@ describe('historyButtons（コントローラー行の ◀ ▶ を押せるか�
     const choosing = resolvePromotion(before, tapSquare(tapSquare(before, sq('1d')), sq('1c')));
     expect(isChoosingPromotion(choosing)).toBe(true);
     expect(historyButtons(choosing, false)).toEqual({ canUndo: true, canRedo: true });
+  });
+});
+
+/** 🔴 回帰（2026-12-10）。玉のいるマスへ動かす・打つと、玉が盤から消えて戻せなくなっていた */
+describe('自由編集では玉のいるマスへ動かせない', () => {
+  it('盤の駒を玉の上へ動かしても局面は変わらず、選択だけ解ける', () => {
+    const s = tapSquare(tapSquare(createStudySession(initial), sq('2h')), sq('5a'));
+    expect(currentState(s)).toBe(initial);
+    expect(isStudying(s)).toBe(false);
+    expect(s.selection).toBeNull();
+  });
+
+  it('持ち駒を玉の上へ打っても局面は変わらず、選択だけ解ける', () => {
+    const start = parseSfen('4k4/9/9/9/9/9/9/9/4K4 b G 1')!;
+    const s = tapSquare(tapHand(createStudySession(start), 'sente', 'G'), sq('5a'));
+    expect(currentState(s)).toBe(start);
+    expect(s.selection).toBeNull();
+  });
+});
+
+/** 🔴 回帰（2026-12-10）。配置の調整を、手番側の最善と比べて採点していた */
+describe('採点するのは手番側のルールどおりの手だけ', () => {
+  const tapMove = (from: string, to: string) =>
+    tapSquare(tapSquare(createStudySession(initial), sq(from)), sq(to));
+
+  it('手番側のルールどおりの手は採点する', () => {
+    expect(lastMoveGradeTarget(tapMove('7g', '7f'))?.move).toBe('7g7f');
+  });
+
+  it('手番でない側の駒を動かした段（配置の調整）は採点しない', () => {
+    const s = tapMove('3c', '3d');
+    expect(lastMove(s)).toBe('3c3d');
+    expect(lastMoveGradeTarget(s)).toBeNull();
+  });
+
+  it('手番側でも、動けないマスへ動かした段は採点しない', () => {
+    expect(lastMoveGradeTarget(tapMove('7g', '7e'))).toBeNull();
+  });
+
+  it('二歩になる打ち方は採点しない', () => {
+    const start = parseSfen('4k4/9/9/9/9/9/4P4/9/4K4 b P 1')!;
+    const s = tapSquare(tapHand(createStudySession(start), 'sente', 'P'), sq('5d'));
+    expect(lastMove(s)).toBe('P*5d');
+    expect(lastMoveGradeTarget(s)).toBeNull();
+  });
+});
+
+describe('shouldRecreateStudy（盤の持ち主の局面が変わったとき）', () => {
+  const seen = { baseKey: '42:1:5', discardKey: '0' };
+
+  it('検討していなければ、起点が変わったら作り直す', () => {
+    expect(shouldRecreateStudy(seen, seen, false)).toBe(false);
+    expect(shouldRecreateStudy(seen, { ...seen, baseKey: '43:-:0' }, false)).toBe(true);
+  });
+
+  it('🔴 検討中は起点が変わっても捨てない（解析の更新で読み筋が短くなった）', () => {
+    expect(shouldRecreateStudy(seen, { ...seen, baseKey: '42:1:3' }, true)).toBe(false);
+  });
+
+  it('discardKey が変わったら検討中でも捨てる（出題の手順を叩いた）', () => {
+    expect(shouldRecreateStudy(seen, { ...seen, discardKey: '1' }, true)).toBe(true);
   });
 });

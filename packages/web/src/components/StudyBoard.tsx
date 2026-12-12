@@ -25,6 +25,7 @@ import {
   isChoosingPromotion,
   isLastMovePromoted,
   isStudying,
+  shouldRecreateStudy,
   lastMove,
   lastMoveGradeTarget,
   redo,
@@ -104,7 +105,7 @@ export interface StudyBoardProps {
   /** 棋譜側が表示している局面 */
   baseState: BoardState;
   /**
-   * 棋譜側の表示局面を表す鍵。**これが変わったら検討を作り直す**。
+   * 棋譜側の表示局面を表す鍵。**検討していない間に変わったら作り直す**（検討中は捨てない。`shouldRecreateStudy`）。
    *
    * ⚠ 検討中は手送りができない（コントローラーは undo / redo になる）ので、
    * 通常これが変わるのは検討を始める前だけ。棋譜そのものが差し替わったときの保険でもある。
@@ -114,6 +115,8 @@ export interface StudyBoardProps {
    * 描画が止まらなくなる。手数・分岐位置という「どこを見ているか」を鍵にする。
    */
   baseKey: string;
+  /** これが変わったら、検討中でも検討を捨てて作り直す（出題の解答後に手順を叩いた。prd/13 §7.12） */
+  discardKey?: string;
   /** 棋譜側の直前手の移動先。検討を始めるまでの強調に使う */
   baseLastMoveTo: [number, number] | null;
   flipped: boolean;
@@ -202,6 +205,7 @@ export interface StudyBoardProps {
 export function StudyBoard({
   baseState,
   baseKey,
+  discardKey = '',
   baseLastMoveTo,
   flipped,
   sente,
@@ -220,7 +224,7 @@ export function StudyBoard({
     () => initialSession ?? createStudySession(baseState),
   );
   const [replay, setReplay] = useState<Replay | null>(null);
-  const [seenKey, setSeenKey] = useState(baseKey);
+  const [seen, setSeen] = useState({ baseKey, discardKey });
   /** 評価の要求と結果（走っている要求の番人も持つ。`lib/useStudyEval.ts`） */
   const studyEval = useStudyEval(initialEval);
   const { evalState } = studyEval;
@@ -229,8 +233,9 @@ export function StudyBoard({
   // 確認ダイアログは出さない（連打を妨げないため・検討は元々保存しない）。
   // レンダー中に捨てるのは「props が変わったら state を作り直す」定石で、
   // effect でやると **1 フレームだけ古い検討局面が見える**ため。
-  if (seenKey !== baseKey) {
-    setSeenKey(baseKey);
+  // 🔴 検討中は起点の変化では捨てない（解析の更新で、組み立てた手順が黙って消えていた）
+  if (shouldRecreateStudy(seen, { baseKey, discardKey }, isStudying(session))) {
+    setSeen({ baseKey, discardKey });
     setSession(createStudySession(baseState));
     setReplay(null);
     // 🔴 **走っている要求もこの場で捨てる**（`reset` の中。effect の後片付けに任せると、

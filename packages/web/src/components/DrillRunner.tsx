@@ -8,6 +8,7 @@ import {
   applyStudyMoves,
   cancelPromotion,
   choosePromotion,
+  clearSelection,
   currentState,
   isChoosingPromotion,
   lastMove,
@@ -187,7 +188,10 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
         ? replay.cursor
         : initialCursor(lines, reveal ? reveal.played : []);
   function moveReplay(next: ReplayCursor) {
-    if (replayOwner) setReplay({ of: replayOwner, cursor: next });
+    if (!replayOwner) return;
+    setReplay({ of: replayOwner, cursor: next });
+    // 再生で離れた盤には選択を出さない。残すと、戻ったときに選んだ覚えのない選択が現れる（prd/13 §7.9）
+    if (session) setSession(clearSelection(session));
   }
   // 解答後のキーは検討盤（`StudyBoard`）が 1 本で受ける（検討中は undo / redo、そうでなければ下の `replayNav`。prd/13 §7.12）
   useReplayKeys(reveal ? [] : lines, cursor, moveReplay);
@@ -204,7 +208,7 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
   };
   /**
    * 解答後に手順を叩いた回数。🔒 **手順を叩いたら検討を捨ててその手順の再生へ戻る**（prd/13 §7.12）——
-   * いま再生している手順を叩いても位置は変わらないので、検討盤の起点の鍵にこれを混ぜて作り直させる
+   * いま再生している手順を叩いても位置は変わらないので、検討盤の `discardKey` に渡して作り直させる（検討中でも捨てる）
    */
   const [studyEpoch, setStudyEpoch] = useState(0);
   function selectRevealLine(index: number) {
@@ -328,6 +332,8 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
     if (!practice) noteRecorded(step.result.verdict);
     setSession(sessionOf(drill, line));
     setMiss(null);
+    // エンジンの準備待ちで盤に残していた手は捨てた。待ちの案内も消す
+    setUngradableAt(null);
     setReveal({ ...step.result, practice, recorded: nextRecorded, played: line });
   }
 
@@ -459,7 +465,8 @@ export function DrillRunner({ initial, search }: { initial: SolveData; search: D
         */
         <StudyBoard
           baseState={replayed?.state ?? state!}
-          baseKey={`${studyEpoch}:${cursor ? `${cursor.line}:${cursor.position}` : '-'}`}
+          baseKey={cursor ? `${cursor.line}:${cursor.position}` : '-'}
+          discardKey={String(studyEpoch)}
           baseLastMoveTo={replayed?.lastMove ? moveDestination(replayed.lastMove) : null}
           flipped={flipped}
           keyboardNav={replayNav}

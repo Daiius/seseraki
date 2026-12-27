@@ -11,7 +11,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "hono": "^4.13.16",
+    "hono": "^4.13.26",
     "shared": "workspace:*"
   },
   "devDependencies": {

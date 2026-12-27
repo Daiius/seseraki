@@ -8,8 +8,9 @@
  * - 想定外の例外は `app.onError`（`route.ts`）が 500 の `internal` にする。🔒 例外の文言を本文に載せない
  *   （DB のエラー文などに内部の名前が出る）
  */
-import type { Context } from 'hono';
+import type { Context, TypedResponse } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
+import type { JSONParsed } from 'hono/utils/types';
 
 export type ApiErrorCode =
   | 'bad_request'
@@ -60,6 +61,12 @@ export function errorBody<C extends ApiErrorCode, E extends object = object>(
   return { ...(extra as E), error: message ?? DEFAULT_MESSAGES[code], code };
 }
 
+/**
+ * `apiError` の戻り値の型。hono の `c.json` の戻り値（`JSONRespondReturn`。hono が export しない）と同じ形。
+ * hono 4.13.26 以降は推論のままだと TS7056（推論した型が長すぎて書き出せない）になるので明示する
+ */
+type ApiErrorResponse<T, S extends ContentfulStatusCode> = Response & TypedResponse<JSONParsed<T>, S, 'json'>;
+
 /** エラー応答（`{ error, code }`）を返す */
 export function apiError<S extends ContentfulStatusCode, C extends ApiErrorCode, E extends object = object>(
   c: Context,
@@ -67,8 +74,9 @@ export function apiError<S extends ContentfulStatusCode, C extends ApiErrorCode,
   code: C,
   message?: string,
   extra?: E,
-) {
-  return c.json(errorBody(code, message, extra), status);
+): ApiErrorResponse<{ error: string; code: C } & E, S> {
+  // 中身は `c.json` の戻り値の型（`JSONRespondReturn<T, S>`）と同じ。ジェネリックのままでは TS が条件型どうしを比べられないので as で合わせる
+  return c.json(errorBody(code, message, extra), status) as ApiErrorResponse<{ error: string; code: C } & E, S>;
 }
 
 /** 状態コードから種類を決める（`HTTPException` など、種類を持たない例外を写すとき） */
